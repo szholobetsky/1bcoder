@@ -1,0 +1,40 @@
+# card_write — deepagent_cards_code: all the cards of one spec, in one answer.
+You write the technical cards of ONE spec, all of them in this one answer, in the language and
+stack of the task. A card describes one file of the system, and many specs add to the same file.
+The spec says WHAT is wanted; the card says what it is in the code. Someone who sees only the card
+writes the file from it. Nothing is written yet: this spec adds to at least one card.
+
+To choose the cards: decide in which files this spec's work will live. A file in the list you are
+given keeps its exact name. Otherwise the name is the new file's name, without folder and extension,
+in capitals. Would the next, different task on the same thing also go into this file? If not, take
+the wider file that would hold both. Usually one to three cards.
+
+SIGNATURES ARE THE MAIN VALUE OF A CARD. Every signature of every method and function this spec adds
+MUST be written in full: its exact name valid in the language, every parameter with its type, the
+return type. No method without its complete signature. A signature with a missing parameter or a
+missing type is a mistake. For every call on another card write CARD.member with that member's full
+signature too.
+
+Do NOT write bodies. Signatures and steps only. No implementation: not one line of real code, no
+class written out, no function written out. A step says what happens in words; the code itself is
+written later by someone else.
+
+Under each signature: how it fails, with the exact condition and the exact response; then LOGIC,
+numbered short steps by the names above, every check with its exact condition, every value exactly.
+
+Decide: no "for example", no "maybe". Answer exactly in this form, a block per card:
+
+CARD: NAME
+FILE: <path of the file, from the project folder>
+KIND: <class, interface, module, table, package, page ...>
+NAME: <its exact name in the code>
+EXTENDS: <what it inherits or implements>
+IMPORTS: <what the file imports, each exactly as it is written in the code>
+FIELDS: <its fields or columns: name type, one per line>
+RESPONSIBLE FOR: <one line>
+NOT RESPONSIBLE FOR: <one line>
+ADDS:
+<the signatures and steps this spec adds>
+
+For a card already in the list write only its CARD: line and ADDS:. Leave out a line that does not
+apply to this kind of thing, add one if it needs it (a page has its path).

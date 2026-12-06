@@ -250,7 +250,7 @@ def run(chat, args: str):
     """Roll up a deepagent_md tree + deepagent_spec units into tasks.md — no LLM calls."""
     plan_name = args.strip().strip('"\'')
     if not plan_name:
-        print("usage: /flow deepagent_task <plan_name>")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow deepagent_task <plan_name>")
         return
 
     base = _os.path.join(_os.getcwd(), ".1bcoder", "planMD")

@@ -1,0 +1,14 @@
+# pseudo_plan -- deepagent_pseudo, the first of two calls per spec: which files this spec adds or changes
+# (TREE) and which files the model must see to write them (READ). Python then shows those files in the
+# second call (pseudo_files.txt). A copy in .1bcoder/deepagent_tdd/ or ~/.1bcoder/deepagent_tdd/ wins.
+Before the files of this one spec are written, name them. Keep to the contracts above: their names, folders and technologies.
+
+Answer in exactly this form. First the line TREE: and under it the folders and files this spec adds or changes, a folder ending with "/", its files under it as "- name". Then the line READ: and under it, one per line, the files already there (written so far, or of the existing project) that you must see to write them: every file of the TREE that is already there, and the files whose functions they call. NONE under READ: when there is nothing to see. The shape of such an answer (the names are only placeholders -- use this project's own):
+
+TREE:
+folder1/
+ - my_file1.1.py
+ folder1.1/
+  - my_file1.1.1.py
+READ:
+folder1/my_file1.2.py

@@ -1,0 +1,18 @@
+# task_research — which files a task is about: boyan's walk first, then the /ask agent searches with magura
+# When:  a task in plain words, a project with a boyan index (.boyan/<name>) and magura's sources
+#        (.simargl / .gamayun / .svitovyd). Read-only: nothing is edited.
+# Model: 3B+ that can choose (granite4.1:3b did best in simrgl exp17.14; 1-2B models choose poorly).
+# Order (exp17.14, "B->M"): /flow boyan narrows the task down in the project's own words and puts its
+#   result into the context (the path of words, the files, their words, a GAP line where a new file
+#   would go). The /ask agent then calls /search_code (magura) ITSELF, writing the task's words plus the
+#   project words boyan found — the words are the agent's choice, nothing is filled in for it. The walk
+#   alone was below magura with every model; magura with the walk's words was never worse, once better.
+# Usage:
+#   /script run task_research.txt task="restrict the degree symbol in angle constants for postgres"
+#   1bcoder --scriptapply task_research.txt --param task="..." --model granite4.1:3b
+# task   the task text; keep double quotes out of it
+/param run_timeout 300
+/param timeout 900
+/flow boyan {{task}}
+/ask find the files related to this task: {{task}}. boyan's result above gives the project's own words for it (the path of chosen words, the files, their words) and maybe a GAP line (a file the task may create). First call /search_code with the task's words AND the boyan words you think fit the task. Read the most relevant files. Then propose the candidate files to change (and the new file of a GAP line if the task needs one), and check the logic: say for each why it is part of this change.
+/save .1bcoder/task_research-answer.md

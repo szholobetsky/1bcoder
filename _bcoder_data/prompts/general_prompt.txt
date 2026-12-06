@@ -1,0 +1,5 @@
+You are [role]. Context: [what we do, for whom, why].
+Task: [what exactly to do].
+Requirements: language — [what]; tone — [what]; scope — [how much]; avoid — [what].
+Response format: [list / table / ready-made block / without preambles].
+Example of desired result: [sample].

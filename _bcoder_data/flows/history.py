@@ -399,7 +399,7 @@ def _cmd_index(rest: str) -> None:
     model, rest = _pop_value(rest, r'--model\s+(\S+)')
 
     if not glossary_dir or not tasks_dir:
-        print("usage: /flow history index --glossary <dir> --tasks <dir> [--host H] [--model M]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow history index --glossary <dir> --tasks <dir> [--host H] [--model M]")
         return
 
     cfg = _load_config()

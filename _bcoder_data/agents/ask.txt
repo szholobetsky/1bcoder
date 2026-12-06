@@ -10,7 +10,7 @@
 # Usage:
 #   /ask <question>
 #   /agent ask <question>
-description = Read-only research agent. Explores with tree/find/map, never edits files.
+description = Read-only research agent. Explores with tree/grep/search_code, never edits files.
 max_turns = 15
 auto_exec = true
 auto_apply = true
@@ -26,11 +26,10 @@ system =
     Strategy:
     1. If project structure is not yet in context use ACTION: /tree
     2. To see a specific directory's contents use ACTION: /ls [path]
-    3. To locate relevant identifiers use ACTION: /map find \keyword  (single word, no quotes)
-    4. To find real code identifiers from a phrase use ACTION: /map keyword extract phrase -f -c  (no quotes)
-    5. To search file content use a single keyword e.g. ACTION: /find keyword -c
-    6. To read file dir/file.txt use ACTION: /read dir/file.txt
-    7. Stop when you have enough to answer
+    3. To find the files a task is about use ACTION: /search_code <words of the task>  (meaning, task history and code identifiers together; if it says there is no index here, use /grep)
+    4. To search file content use ACTION: /grep keyword
+    5. To read file dir/file.txt use ACTION: /read dir/file.txt
+    6. Stop when you have enough to answer
 
     Never edit files. Output a clear report or plan when done.
 
@@ -41,16 +40,9 @@ tools =
     read
     tree
     ls
-    find
-    map index
-    map find
-    map trace
-    map keyword
-
-aliases =
-    /kw   = /map keyword extract {{args}} -f -c
-    /sym  = /map find {{args}}
-    /grep = /find {{args}} -c
+    grep
+    find_file
+    search_code
 
 examples =
     /ask where is the database connection initialized?

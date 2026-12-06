@@ -250,3 +250,15 @@ def test_ctrl_c_raised_in_a_continuation_also_cancels(cli, monkeypatch):
     monkeypatch.setattr(chat, "_input", interrupted)
     with pytest.raises(KeyboardInterrupt):
         cli._read_more("first part " + BS)
+
+
+def test_fix_path_fixes_only_the_missing_segment(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src" / "sqlfluff" / "rules").mkdir(parents=True)
+    (tmp_path / "src" / "sqlfluff" / "rules" / "base.py").write_text("x")
+    (tmp_path / "sqlfluffrs").mkdir()
+    assert chat._fix_path("sqlfluff/rules") == "src/sqlfluff/rules"        # found deeper, not sqlfluffrs
+    assert chat._fix_path("src/sqlfluff/rulez/base.py") == "src/sqlfluff/rules/base.py"
+    assert chat._fix_path("src/sqlfluff/rules/bsae.py") == "src/sqlfluff/rules/base.py"
+    assert chat._fix_path("src/sqlfluff/rules") is None                    # exists: untouched
+    assert chat._fix_path("src/nothing/like/this.py") is None              # a segment matches nothing

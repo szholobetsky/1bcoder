@@ -11,7 +11,7 @@ Usage:
   /rag list                    show all registered projects
   /rag add [name] [path]       register cwd (or given path) as a named project
   /rag remove <name>           remove project from registry
-  /rag init                    run the mokosh init wizard in cwd (repository + tracker -> .mokosh/project.yaml)
+  /rag init                    run the mokosh init wizard in cwd (repository + tracker -> .mokosh/<name>/project.yaml)
   /rag ingest [--phase git|tasks] [--force]  run mokosh ingest (commits + tasks -> units.db)
   /rag status                  run simargl status in cwd
 
@@ -166,7 +166,7 @@ def run(chat, args: str):
     if sub == "remove":
         name = tokens[1] if len(tokens) > 1 else ""
         if not name:
-            print("usage: /rag remove <name>")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /rag remove <name>")
             return
         if _remove_project(name):
             print(f"[rag] removed '{name}' from registry")
@@ -218,7 +218,7 @@ def run(chat, args: str):
         cwd, rest = _extract_path(rest)
         query = rest.strip().strip('"\'')
         if not query:
-            print("usage: /rag search <query>")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /rag search <query>")
             return
 
         if not _os.path.isdir(cwd):
@@ -243,6 +243,6 @@ def run(chat, args: str):
         return
 
     # ── unknown ───────────────────────────────────────────────────────────────
-    print("usage: /rag index | search <query> | list | add [name] [path] | remove <name>")
+    print("NOT DONE - WRONG COMMAND FORMAT\nusage: /rag index | search <query> | list | add [name] [path] | remove <name>")
     print("       /rag init | ingest | status")
     print("       Use @r in command to pick a RAG project interactively")

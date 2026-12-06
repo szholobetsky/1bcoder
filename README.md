@@ -69,6 +69,93 @@ The payoff: 1bcoder works offline, on a laptop, on a phone, on hardware you alre
 
 ---
 
+## Where 1bcoder stands among other harnesses
+
+1bcoder was measured against other harnesses on the same local models, the same tasks and the same
+hardware (a 6 GB GPU or a CPU, Ollama). The experiments are in the
+[SIMARGL repository](https://github.com/szholobetsky/simrgl): exp15, exp15.1, exp17.16, exp17.17. The short
+version: **the others are better agents; 1bcoder is better at keeping a small model on a short leash.**
+
+### What the others do better (measured)
+
+| harness | where it beat 1bcoder |
+|---|---|
+| [aider](https://aider.chat) | Editing a file step by step with 2–3B models: 18 of 18 against 1bcoder's 15–17 (granite4.1:3b, exp15). aider puts the current file, read from disk, into every request once. 1bcoder kept a copy of every read in the history, and the model then rewrote the file from an old copy. `/watch` came out of this. |
+| [pi](https://github.com/badlogic/pi-mono) | A real change with a strong tool-trained model (gpt-oss:20b): pi wrote a working sqlfluff rule; 1bcoder read the right files for 20 turns and never started writing (exp15.1). A free shell (`find \| grep`, `sed -n`) and native tool calls beat one text command per turn when the model is good at tools. |
+| [mini-SWE-agent](https://github.com/SWE-agent/mini-swe-agent) | Its protocol is the simplest of all (one bash block a turn, about 100 lines of agent). It is the cleanest base for a benchmark. With 3–4B models it fell on its own format rule ("exactly one command"), so its strength did not show here (exp17.16). |
+| [Continue CLI (`cn`)](https://github.com/continuedev/continue) | Not measured in these experiments yet. |
+
+The others are also easier to start with and have larger communities. You do not need to learn a command
+language to use them. They pay off with a strong, tool-trained model only under one condition: your hardware
+must read a context of 16–32k tokens fast enough. Their system prompts, tool schemas and file reads fill
+that much. Even 8k is often not enough for practical work. When the condition holds, 1bcoder's layer of text
+actions only costs turns (exp15.1).
+
+### The real limit: how much context the hardware reads in time
+
+The size of a model does not decide the harness alone. What decides it is how many tokens of context your
+machine can process before the answer becomes too slow. That depends on:
+
+- the CPU or GPU;
+- above all, the memory bandwidth;
+- the architecture: MoE models on a CPU are fast on short prompts, but on longer ones they are slow to
+  give the first token.
+
+`/flow ctxtimer` measures it. It grows the context step by step and finds the size at which the first
+token arrives later than a threshold you set. In the author's use, MoE models on a CPU with a 10-minute
+timeout stopped answering at about 3–4k tokens. These numbers are not a published experiment: they change
+with every machine. Measure your own.
+
+Under a 4k context pi or mini-SWE-agent will not finish even a small calculator task, write a spec or build
+a glossary. This is from the author's use, not a published experiment. Their prompt and their reads alone
+fill the window. 1bcoder is built for that window:
+
+- `/scan` reads a large file chunk by chunk;
+- `/loop` runs an action on every item of a stream;
+- the `deepagent_*` flows write specs and plans by recursive decomposition;
+- `/flow glossary` reads a heap of documents one chunk per call;
+- the web flows (`webask`, `webanalys`, `webcrawl`, `webindex`) and `/flow rag` look through large collections;
+- manual context control (`/ctx`, `/smartread`, compaction, savepoints) keeps only what the next question
+  needs.
+
+You can work with a big model for a while, save the context and continue on a small one (`/model`, `/host`,
+`/ctx save` / `/ctx load`). Other harnesses can switch models too. 1bcoder adds a context prepared to fit
+the small model's window.
+
+### What 1bcoder does that they do not
+
+- **Manual context control.** `/read`, `/smartread`, `/ctx save` / `/ctx load`, compaction, rollback. The person, or a
+  script, decides what the model sees; the model never has to search.
+- **Supervised loops.** Gates (`/proc`) check each reply in Python. `--done` keeps a plan step until the model gives a
+  conclusion backed by a command it actually ran. `[p]lan` and `[c]ontinue` let the person correct the run
+  at any stop.
+- **Scripts instead of autonomy.** A search done by a script, then one question to the model. In exp17.17
+  1–2B models read the top 5 files a script found and named the right file first in 5 of 6 tasks (lfm3:1.7b,
+  17 s a task; gemma3:1b 4 of 6). This is the ceiling: in the sixth task the right file was not among the
+  five. The same models cannot drive a search as agents. In exp17.16 on the same task:
+  - 1bcoder's `task_research` reached a gold file with 2 of 4 models (3–4B);
+  - pi reached one with 1 of 3;
+  - mini-SWE-agent reached one with 1 of 4.
+- **Short prompts, text actions.** No native tool calls needed. Granite and ministral answered pi's first
+  turn with an empty message; under 1bcoder the same models worked (exp17.16).
+
+### Where to use it
+
+Pick the harness by the context your hardware reads in time (`/flow ctxtimer`), then by the model:
+
+| model / hardware | harness |
+|---|---|
+| a tool-trained model, and the hardware reads 16–32k tokens in time (usually a GPU that holds the model) | pi, aider, opencode — or 1bcoder, if you want the manual control |
+| any model where only ~4k reads in time, e.g. a MoE ~30B-A3B (qwen3.5:31b-a3b) on a CPU | 1bcoder: `deepagent_*`, `/scan`, `/loop`, glossary, contexts under ~4k |
+| ~4B with tools (granite, ministral, nemotron), context up to 8k | 1bcoder agents (`/ask`, `task_research`) on short tasks; aider for editing one file |
+| ~1–2B (gemma3:1b, qwen3:1.7b, lfm3:1.7b, qwen2.5-coder:1.5b) | 1bcoder as "chat+": the person or a script builds the context, the model answers one question. qwen3:1.7b can also run the `/ask` agent. |
+| thinking 1–2B (lfm3:1.2b, vibethinker:1.5b) | Good reasoning, but slow on a CPU: use them for one question on a prepared context. |
+
+The default sampling is not universal either: a repetition penalty or a short `num_predict` that saves one
+model from looping can break another's paths. Set them per model with `/param`, not once for everyone.
+
+---
+
 ## What 1B models are actually good at
 
 1B models fail at open-ended tasks. They excel at **bounded tasks** — where the answer is almost fully determined by the input you give them. The key is to use 1bcoder's navigation tools to narrow context to exactly what the model needs, then ask a specific question.
@@ -767,9 +854,11 @@ When the loop finishes you are prompted: **`[s]ummary / [a]ll / [n]one`** — ch
 | `e` | Edit the command before executing (copies to clipboard on Windows) |
 | `f` | Send feedback to the AI and skip the action (redirect the model mid-loop) |
 | `q` | Stop the agent |
+| `a` | Execute, and answer every later question yes by itself (AUTO) |
 
+- **AUTO ↔ MANUAL while it works** — **Alt+M** (or **Shift+Tab** / **F2**) switches who answers the `[Y/n]` questions, in an agent, a script (`/script apply`), a `/command` or a flow; the next question follows the switch (start with `-y`, press Alt+M when you want to check each step yourself, press again to let it run). A switch prints `MODE: AUTO` / `MODE: MANUAL`, puts it into the window title, and every question shows `[AUTO]` / `[MANUAL]` in front. `/yes on | off | default` sets it at the prompt; the mode stays for the session. Never answered by itself: a default-no question (`[y/N]`, a deletion) and a retry after an interrupt.
 - **`plan: step1, step2, ...`** — optional comma-separated list of items injected as hints one per turn
-- **`file: <steps.txt>`** — load steps from a `.txt` or `.md` file; numbered/bulleted list items become steps; `### Example` / `### Summary` sections are injected as context before step 1; `max_turns` is raised automatically if the file has more steps than the default limit; gate FAIL on a step retries it
+- **`file: <steps.txt>`** — load steps from a file: when it has `===` lines, it is cut only there (each piece one step — the way to split a plan by hand); otherwise one step per `## N.` heading (the format `/plan` writes), the heading and every line under it; the rest (`### Why`, `### Files`, `### Check`, `### Summary`, `### Example`) is injected once as context before step 1; `max_turns` is raised automatically if the file has more steps than the default limit; gate FAIL on a step retries it
 
 When the loop finishes you are prompted: **`[s]ummary / [a]ll / [n]one`** — choose how much of the agent's conversation to pull into your main context.
 
@@ -1913,7 +2002,7 @@ For human input, the corrected command is shown with `[fix?]` and you are asked 
 
 ## Part of the SIMARGL toolkit
 
-1bcoder is one of ten tools that together form an **intellectual development support system**:
+1bcoder is one of thirteen tools that together form an **intellectual development support system**:
 
 | Tool | Role |
 |---|---|
@@ -1922,11 +2011,14 @@ For human input, the corrected command is shown with `[fix?]` and you are asked 
 | **[1bcoder](https://github.com/szholobetsky/1bcoder)** | AI coding assistant for small local models — surgical context management, agents, parallel inference, proc scripts |
 | **[yasna](https://github.com/szholobetsky/yasna)** | Session memory — indexes conversations from all AI agents so you can find what was discussed, when, and where |
 | **[radogast](https://github.com/szholobetsky/radogast)** | Context drift monitor — measures how far an AI agent's conversation has drifted from the original task |
-| **[vyrii](https://github.com/szholobetsky/vyrii)** | Local AI web UI — chat, translate, web research, RAG and file management in the browser (Flask; Gradio optional); powered by Ollama or any OpenAI-compatible backend |
+| **[vyrii](https://github.com/szholobetsky/vyrii)** | Local AI web UI — chat, translate, web research, RAG and file management in the browser (Flask); powered by Ollama or any OpenAI-compatible backend |
 | **[syryn](https://github.com/szholobetsky/syryn)** | Bluetooth identity beacon for headless devices — the device's IP is its Bluetooth name; hostname, mDNS and network interfaces on request |
 | **[alkonost](https://github.com/szholobetsky/alkonost)** | Browser cockpit for 1bcoder's flows — the `deepagent_*` spec pipeline (plan tree → specs → task board) and the glossary (build, browse, search), tuned for small local models |
 | **[gamayun](https://github.com/szholobetsky/gamayun)** | Statistical ontology without an LLM — builds triples of terms, identifiers, files and modules from task history or a folder of documents and code; every triple carries its significance test |
 | **[mokosh](https://github.com/szholobetsky/mokosh)** | Dataset gathering — commits of a git repository and the tasks of its tracker (Jira, GitHub, GitLab, YouTrack) in one SQLite database that the other tools read |
+| **[magura](https://github.com/szholobetsky/magura)** | The image of a term across the code, without a build — glossary term → code names → files; triangulation of simargl, gamayun, svitovyd, the glossary and boyan with each source's singles; a field traced through the layers |
+| **[boyan](https://github.com/szholobetsky/boyan)** | The project's own vocabulary — the names a project uses for its parts, learned from its files and task history without an LLM, and a translator (word2vec on the project) from anyone's words to those names and their files; magura's fifth, independent source |
+| **[khors](https://github.com/szholobetsky/khors)** | Markdown document editor inside vyrii and alkonost — write beside the chat, a small local model rewrites the selection or writes at the cursor (shown as a diff to accept), Save as md / ODT / ODP in a theme with formulas and diagrams as LibreOffice objects |
 
 - **simargl** finds the code related to a task by vector search over the task history (embeddings).
 - **svitovyd** answers: *how is the code structured and what depends on what?*
@@ -1938,6 +2030,9 @@ For human input, the corrected command is shown with `[fix?]` and you are asked 
 - **alkonost** answers: *how do I turn one task description into a reviewed, working plan — and see the project's glossary — without a big model or a big context window?*
 - **gamayun** finds the code related to a task through an ontology of significant links between words, files and modules (no LLM).
 - **mokosh** prepares the initial dataset from version control and the issue tracker.
+- **magura** answers: *where does this business term live in the code, and which files do all the tools point to?*
+- **boyan** answers: *what does this project call the thing I am describing, and where does it live?*
+- **khors** answers: *how do I turn a chat, a plan or my notes into a document I can hand over — a text or slides — with a small model's help?*
 
 Together they cover the full development loop: understand the codebase, find relevant history, work with AI locally, remember what was decided, and verify the context stays on target.
 

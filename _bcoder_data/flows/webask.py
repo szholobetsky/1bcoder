@@ -10,7 +10,7 @@ def run(chat, args: str):
         args = (args[:m.start()] + args[m.end():]).strip()
     question = args.strip()
     if not question:
-        print("usage: /flow webask <question> [-d N]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow webask <question> [-d N]")
         return
 
     print(f"[webask] searching: {question} ...")

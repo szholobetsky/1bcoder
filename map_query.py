@@ -627,6 +627,95 @@ def keyword_to_files(map_path: str, word: str) -> list:
     return files
 
 
+# ── a task text -> files ─────────────────────────────────────────────────────────
+#
+# The search of svitovyd (graph.files_for_text, simrgl exp11), copied — not imported, so
+# 1bcoder needs no svitovyd: the map formats are the same. /search_code falls back to it
+# when the folder has no simargl / gamayun / svitovyd index.
+#   - a word that IS an identifier the code defines (TimestampITCase) means exactly it;
+#   - any other word means every defined identifier whose subwords contain its subwords of
+#     >= 5 letters ("telemetry" -> TelemetryData, TelemetryDataJsonWriter).
+# A word weighs log(files in the map / files defining its identifiers); a word found in more
+# than 2 % of the files, or a common English word, is skipped. Reads map.txt only.
+
+_TEXT_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]+")
+_MIN_PART = 5
+_MAX_SHARE = 0.02
+
+_COMMON = frozenset("""
+about above according actually added adding after again against allow allows almost along already also
+although always among another anyone anything anyway appear appears around asked available based
+because become before behind being below better between beyond cannot cases cause caused causes
+certain change changed changes check checked clear close could currently default described different
+doesn during each early either else enough ensure every everything example except expected false
+fails fine first fixed following found further given going happen happens having however ideally
+improve include included including indeed instead issue issues itself known large later least
+let's likely little longer looks makes maybe means might minor missing moment more mostly much
+multiple needed needs never newer noticed number often other others otherwise outside perhaps
+please possible possibly previous previously probably problem proper properly provide provided
+quite rather really reason related relevant removed replace require required right same seems
+several should shown shows similar simple simply since small something sometimes still such
+support supported sure their there these thing things think third those though three through
+today together trying under unless until update updated using usually value various version
+wants where whether which while whole within without works would wouldn wrong years""".split())
+
+
+def files_for_text(map_path: str, text: str, top: int = 50) -> dict:
+    """The files that define the identifiers a task text names, best first.
+    -> {"files": [{"file", "score", "names"}], "words": [{"word", "identifiers", "files", "weight"}]}
+    Paths use '/'."""
+    import math
+    from collections import defaultdict
+    defines_map, _ = parse_map(map_path)
+    n = max(1, len(defines_map))
+    def_where = defaultdict(list)
+    for f, names in defines_map.items():
+        for name in names:
+            def_where[name].append(f.replace('\\', '/'))
+    parts = {name: frozenset(_split_identifier(name)) for name in def_where}
+    by_part = defaultdict(list)
+    for name, ps in parts.items():
+        for p in ps:
+            by_part[p].append(name)
+    seen, score, names = set(), defaultdict(float), defaultdict(list)
+    words = []
+    for m in _TEXT_TOKEN.finditer(text or ""):
+        w = m.group()
+        exact = def_where.get(w)
+        if exact:
+            key, matched = ("=", w), [w]
+        else:
+            q = frozenset(p for p in _split_identifier(w) if len(p) >= _MIN_PART)
+            if not q:
+                continue
+            key = q
+            first = min(q, key=lambda p: len(by_part.get(p, ())))
+            matched = [x for x in by_part.get(first, ()) if q <= parts[x]]
+        if key in seen:
+            continue
+        seen.add(key)
+        if not matched:
+            continue
+        files = {f for x in matched for f in def_where[x]}
+        if len(files) > max(_MAX_SHARE * n, 3):        # 2 % of a big map; a small map keeps rarer words
+            continue
+        if w.lower() in _COMMON:
+            continue
+        weight = math.log(n / len(files))
+        if weight <= 0:
+            continue
+        words.append({"word": w, "identifiers": len(matched), "files": len(files), "weight": round(weight, 3)})
+        for f in files:
+            score[f] += weight
+        for x in matched:                               # which of its identifiers each file defines (a few)
+            for f in def_where[x]:
+                if len(names[f]) < 6 and x not in names[f]:
+                    names[f].append(x)
+    ranked = sorted(score, key=lambda f: (-score[f], f))[:top]
+    return {"files": [{"file": f, "score": round(score[f], 3), "names": names[f]} for f in ranked],
+            "words": sorted(words, key=lambda x: -x["weight"])}
+
+
 # ── CLI entry point ─────────────────────────────────────────────────────────────
 
 def main():

@@ -513,7 +513,7 @@ def run(chat, args: str):
             rest = (rest[:m.start()] + rest[m.end():]).strip()
         code_dir = rest.strip()
         if not code_dir:
-            print("usage: /flow deepagent_test join <code_dir> [--lang py]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow deepagent_test join <code_dir> [--lang py]")
             return
         base = _os.path.join(_os.getcwd(), ".1bcoder", "code")
         if not _os.path.isabs(code_dir):
@@ -543,7 +543,7 @@ def run(chat, args: str):
             rest = (rest[:m.start()] + rest[m.end():]).strip()
         parts = rest.split()
         if len(parts) < 2:
-            print("usage: /flow deepagent_test redo <joined_path> <func_name> [--lang py] [--review]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow deepagent_test redo <joined_path> <func_name> [--lang py] [--review]")
             return
         joined_path, func_name = parts[0], parts[1]
 
@@ -602,7 +602,7 @@ def run(chat, args: str):
         rest = args[6:].strip()
         code_dir = rest.strip()
         if not code_dir:
-            print("usage: /flow deepagent_test report <code_dir>")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow deepagent_test report <code_dir>")
             return
         base = _os.path.join(_os.getcwd(), ".1bcoder", "code")
         if not _os.path.isabs(code_dir):
@@ -648,7 +648,7 @@ def run(chat, args: str):
 
     joined_path = args.strip().strip('"').strip("'")
     if not joined_path:
-        print("usage: /flow deepagent_test <path/to/joined.py> --lang py [--think] [--syntax] [--run]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow deepagent_test <path/to/joined.py> --lang py [--think] [--syntax] [--run]")
         return
 
     # resolve path

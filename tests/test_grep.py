@@ -20,6 +20,13 @@ def test_parse_include_e_and_max_count():
     assert o["paths"] == ["."]
 
 
+def test_an_option_after_the_pattern_is_an_option():
+    """GNU grep takes options anywhere; gpt-oss wrote `-R "RULES" -n src` and -n became a path."""
+    o = chat._grep_parse('-R "RULES" -n -i src/sqlfluff | head')
+    assert o["patterns"] == ["RULES"] and o["paths"] == ["src/sqlfluff"] and o["i"]
+    assert chat._grep_parse('-- -n src')["patterns"] == ["-n"]
+
+
 def test_parse_unbalanced_quote_falls_back_to_split():
     o = chat._grep_parse("it's here")
     assert o["patterns"] == ["it's"] and o["paths"] == ["here"]
@@ -83,3 +90,33 @@ def test_dollar_and_at_reach_grep_unexpanded(cli, capsys):
     out = capsys.readouterr().out
     assert "src/other.ts:1:nothing here$" in out and "src/Filter.java:3:" in out
     assert "SHOULD-NOT-APPEAR" not in out
+
+
+def test_windows_backslash_path_and_unquoted_regex_kept():
+    o = chat._grep_parse('-i "error" .1bcoder' + chr(92) + 'keep' + chr(92) + 'E' + chr(92) + 'log.txt', windows=True)
+    assert o["patterns"] == ["error"] and o["paths"] == [".1bcoder" + chr(92) + "keep" + chr(92) + "E" + chr(92) + "log.txt"]
+    assert chat._grep_parse(chr(92) + "d+ log.txt", windows=True)["patterns"] == [chr(92) + "d+"]
+    assert chat._grep_parse('"' + chr(92) + 'd+" log.txt', windows=True)["patterns"] == [chr(92) + "d+"]
+
+
+def test_windows_parse_keeps_quotes_spaces_and_the_pipe_cut():
+    o = chat._grep_parse('-n "a b" src' + chr(92) + 'x | head -5', windows=True)
+    assert o["patterns"] == ["a b"] and o["paths"] == ["src" + chr(92) + "x"]
+    assert chat._grep_parse('-n "a b" src | head -5', windows=True)["paths"] == ["src"]
+
+
+def test_posix_parse_still_escapes():
+    assert chat._grep_parse("a" + chr(92) + " b f.txt", windows=False)["patterns"] == ["a b"]
+
+
+def test_backslash_path_found_on_windows(cli, capsys):
+    if os.name != "nt":
+        pytest.skip("a backslash is a path separator only on Windows")
+    cli._cmd_grep("/grep -n setHeader src" + chr(92) + "Filter.java")
+    assert "Filter.java:2:" in capsys.readouterr().out
+
+
+def test_a_garbled_path_is_fixed_and_said(cli, capsys):
+    cli._cmd_grep("/grep -n setHeader sr/Filter.java")
+    out = capsys.readouterr().out
+    assert "not found - searched src/Filter.java instead" in out and "Filter.java:2:" in out

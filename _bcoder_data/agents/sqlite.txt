@@ -22,7 +22,7 @@ system =
     When done, write a plain text answer. Do not write any ACTION when done.
 
     Workflow:
-    1. If db file is not known, find it: ACTION: /find \.(db|sqlite|sqlite3)$ -f
+    1. If db file is not known, find it: ACTION: /find_file \.(db|sqlite|sqlite3)$
     2. Get schema: ACTION: /schema <db_file>
     3. Write a SELECT query based on the schema
     4. Run it: ACTION: /query <db_file> "SELECT ..."
@@ -41,7 +41,7 @@ system =
 
 tools =
     run
-    find
+    find_file
 
 aliases =
     /schema = /run sqlite3 {{args}} ".schema"

@@ -15,13 +15,13 @@ Output:
 Usage in agent file:
   gates =
       pattern-gate "from dual"           "no FROM DUAL in queries"
-      pattern-gate "select \*"           "use explicit column names"
+      pattern-gate "select \\*"           "use explicit column names"
       pattern-gate "@Query"              "use CriteriaBuilder only"
-      pattern-gate "console\.log"        "remove debug logs before committing"
+      pattern-gate "console\\.log"        "remove debug logs before committing"
       pattern-gate "TODO|FIXME|HACK"     "resolve all placeholders before finishing"
 
 Usage from session:
-  /proc gate on pattern-gate "select \*" "use explicit columns"
+  /proc gate on pattern-gate "select \\*" "use explicit columns"
   /proc gate on pattern-gate "print("    "use logging, not print"
 
 Examples:

@@ -59,3 +59,39 @@ def test_a_full_run_keeps_definitions_and_also_counts_mentions(tmp_path, monkeyp
     gl._write_term_file("t", "old term", {"definitions": ["d"], "facts": ["f"], "links": [], "synonyms": [], "history": []})
     assert "SEEN:" not in open(gl._term_path("t", "old term"), encoding="utf-8").read()
     assert gl._read_term_file("t", "old term")["seen"] == []
+
+
+def test_commas_inside_brackets_do_not_split_a_term():
+    raw = "TERMS: sqlfluff, config file types (setup.cfg, tox.ini, .sqlfluff), [sqlfluff:templater], rule"
+    assert gl._extract_terms_marker(raw) == \
+        ["sqlfluff", "config file types (setup.cfg, tox.ini, .sqlfluff)", "[sqlfluff:templater]", "rule"]
+
+
+def test_the_name_drops_brackets_and_what_is_in_them():
+    assert gl._term_name("config file types (setup.cfg, tox.ini)") == "config file types"
+    assert gl._term_name("templater sections ([sqlfluff], [sqlfluff:indentation])") == "templater sections"
+    assert gl._term_name("jinja context (apply_dbt_builtins") == "jinja context"     # never closed
+    assert gl._term_name("[sqlfluff:templater]") == "[sqlfluff:templater]"           # all brackets: kept
+    long_one = "УніверсальнийЕлектроннийТактичнийЧерезЗаборНогуЗадираторUnimate500"
+    assert gl._term_name(long_one) == long_one                                       # no length limit
+
+
+def test_the_article_is_filed_without_brackets_and_keeps_the_full_name(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.md").write_text("x", encoding="utf-8")
+    (tmp_path / "b.md").write_text("y", encoding="utf-8")
+
+    class Listing:
+        def _stream_chat(self, msgs):
+            if "x" == msgs[1]["content"].strip():
+                return "TERMS: config file types (setup.cfg, tox.ini), rule"
+            return "TERMS: config file types (pyproject.toml)"
+
+    gl._cmd_index(Listing(), f"{tmp_path} --project t --terms-only")
+    assert sorted(gl._load_terms("t")) == ["config-file-types", "rule"]
+    data = gl._read_term_file("t", "config-file-types")
+    assert data["names"] == ["config file types (setup.cfg, tox.ini)", "config file types (pyproject.toml)"]
+    assert len(data["seen"]) == 2
+    assert gl._read_term_file("t", "rule")["names"] == []            # no brackets: no NAME:
+    text = open(gl._term_path("t", "config-file-types"), encoding="utf-8").read()
+    assert text.startswith("# config-file-types\n\nNAME:\n- config file types (setup.cfg, tox.ini)\n")

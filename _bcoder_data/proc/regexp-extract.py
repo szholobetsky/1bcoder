@@ -26,7 +26,7 @@ import sys, re
 # ── parse args ───────────────────────────────────────────────────────────────
 args = sys.argv[1:]
 if not args:
-    print("usage: /proc run regexp-extract <pattern> [-i] [-u] [-g N]", file=sys.stderr)
+    print("NOT DONE - WRONG COMMAND FORMAT\nusage: /proc run regexp-extract <pattern> [-i] [-u] [-g N]", file=sys.stderr)
     sys.exit(1)
 
 pattern = args[0]

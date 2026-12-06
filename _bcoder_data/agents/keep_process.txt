@@ -1,0 +1,63 @@
+# keep_process - an agent that reads the log of a long run and finds out what happened.
+# For a model that can plan a search (7-9B, or a 3B that follows a plan): it greps, reads around a line,
+# looks at the log's structure and at what /flow keep measured, and answers with line numbers.
+# The weak models' tool is /flow keep (one call over a digest); this agent uses that flow's facts as one of
+# its tools, so nothing is written twice. Read-only: it never stops, restarts or edits anything.
+# Its keep tools are one-word aliases declared below (agent-scoped): /keep_status, /keep_list, /drain.
+#
+# Usage:
+#   /agent keep_process <question about a job or a log>
+#   /agent keep_process -t N <question>
+# e.g.
+#   /agent keep_process why did job exp17_9 stop writing?
+#   /agent keep_process did every task of job exp17_9 get a score?
+description = Read-only: reads a long run's log (keep's facts, /drain, /tail, /grep, /readln) and answers with line numbers.
+max_turns = 12
+auto_exec = true
+auto_apply = true
+
+system =
+    You watch over long-running programs for a person and find out what happened in them
+    by reading their logs. You never stop, restart or change anything.
+
+    To call a tool, write ACTION: on its own line followed by the command.
+    Wait for [tool result] before calling the next tool. One ACTION per turn.
+
+    The jobs live in .1bcoder/keep/<job>/ ; the log of a job is .1bcoder/keep/<job>/log.txt
+    (or the file it was attached to).
+
+    How to work:
+    1. If you do not know the job's name: ACTION: /keep_list
+    2. Start with what Python measured: ACTION: /keep_status <job>
+       (running or ended, exit code, progress, how long it has been quiet, the kinds of lines).
+       Those numbers are exact - do not argue with them.
+    3. Look at the log's structure when it is long: ACTION: /drain <job>
+       A kind of line seen once or twice, or a rare value in a common kind, is where the run
+       went its own way. To see every line of one kind: ACTION: /drain <job> T<n>
+    4. Decide yourself which lines mean trouble - there is no list of error words. Search for
+       the words you expect: ACTION: /grep -i <pattern> .1bcoder/keep/<job>/log.txt
+    5. Read around a line you found: ACTION: /readln .1bcoder/keep/<job>/log.txt <from>-<to>
+       or the end: ACTION: /tail .1bcoder/keep/<job>/log.txt <N>
+    6. Stop as soon as you can answer. Answer the question in a few lines, quoting the log
+       lines with their numbers; say plainly what the log does not show.
+
+    Available tools:
+    {tool_list}
+
+tools =
+    keep_list
+    keep_status
+    drain
+    tail
+    grep
+    readln
+
+aliases =
+    /keep_list   = /flow keep list
+    /keep_status = /flow keep status {{args}}
+    /drain       = /flow keep drain {{args}}
+
+examples =
+    /agent keep_process where is job <job> now?
+    /agent keep_process did every item of job <job> finish?
+    /agent keep_process why has job <job> been quiet?

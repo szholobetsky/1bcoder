@@ -53,7 +53,9 @@ _TOOL_ALIASES = {
     "tree": "tree", "print_tree": "tree", "list_tree": "tree",
     "find": "find", "find_files": "find",
     "grep": "grep", "rg": "grep", "ripgrep": "grep", "search": "grep", "search_files": "grep",
-    "search_code": "grep", "grep_search": "grep",
+    # repo_browser.search_code (gpt-oss) is our /search_code: with the task text it gave
+    # sqlfluff's base.py, default_config.cfg, config_info.py and a near rule (exp15)
+    "search_code": "search_code", "grep_search": "grep",
     "run": "run", "bash": "run", "shell": "run", "exec": "run", "execute": "run", "run_command": "run",
 }
 
@@ -156,6 +158,12 @@ def _tool_call_to_action(cmd: str, args) -> str:
         if pattern is None:
             return "/grep"
         return "/grep " + " ".join(flags + [shlex.quote(pattern)] + [shlex.quote(p) for p in paths])
+    if cmd == "search_code":
+        # the words of the search only: a path, a limit or a flag means nothing to it
+        words = [str(v) for k, v in args.items()
+                 if isinstance(v, str) and v.strip() and k.lower() not in _TOOL_PATH_ARGS | _TOOL_LIMIT_ARGS
+                 | _TOOL_GLOB_ARGS]
+        return f"/search_code {' '.join(words)}".rstrip()
     vals = []
     for key, v in args.items():
         if cmd == "find" and key.lower() in _TOOL_LIMIT_ARGS:
@@ -190,6 +198,62 @@ def _tool_calls_to_actions(tool_calls) -> list:
     return out
 
 
+def _rate_limit_wait(resp):
+    """Seconds a 429 asks to wait: Retry-After, else Groq's "try again in 7.6s" / "1m2.5s";
+    capped at 90. None when it says nothing."""
+    try:
+        return min(90.0, float(resp.headers.get("retry-after", "")) + 1)
+    except (TypeError, ValueError):
+        pass
+    text = resp.text or ""
+    m = re.search(r"try again in ([\d.]+)ms", text)
+    if m:
+        return float(m.group(1)) / 1000 + 1
+    m = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", text)
+    if m:
+        return min(90.0, int(m.group(1) or 0) * 60 + float(m.group(2)) + 1)
+    return 20.0 if "rate limit" in text.lower() else None
+
+
+def _failed_tool_call_actions(body: str) -> list:
+    """Groq (through LiteLLM too) rejects a native tool call the request did not declare —
+    gpt-oss calls its built-in container.exec — with 400 tool_use_failed, the call itself
+    in "failed_generation" (a JSON string, nested in the error text). That call is read
+    as if it had arrived: ACTION lines, else []."""
+    if "tool_use_failed" not in body or "failed_generation" not in body:
+        return []
+    dec = json.JSONDecoder()
+
+    def find(obj, depth=0):
+        if depth > 6:
+            return None
+        if isinstance(obj, dict):
+            if isinstance(obj.get("failed_generation"), str):
+                return obj["failed_generation"]
+            for v in obj.values():
+                got = find(v, depth + 1)
+                if got:
+                    return got
+        elif isinstance(obj, str) and "failed_generation" in obj:
+            for m in re.finditer(r"\{", obj):
+                try:
+                    inner, _ = dec.raw_decode(obj, m.start())
+                except json.JSONDecodeError:
+                    continue
+                got = find(inner, depth + 1)
+                if got:
+                    return got
+        return None
+
+    try:
+        gen = find(json.loads(body))
+        call = json.loads(gen) if gen else None
+    except (json.JSONDecodeError, TypeError):
+        return []
+    calls = call if isinstance(call, list) else [call]
+    return _tool_calls_to_actions([{"function": c} for c in calls if isinstance(c, dict) and c.get("name")])
+
+
 # ── /grep: the grep every model already knows, in pure Python ────────────────
 
 def _bre_to_python(p: str) -> str:
@@ -208,12 +272,19 @@ def _bre_to_python(p: str) -> str:
     return "".join(out)
 
 
-def _grep_parse(arg_str: str) -> dict:
+def _grep_parse(arg_str: str, windows: bool | None = None) -> dict:
     """grep-style arguments -> options. Anything after an unquoted | ; && > is
-    dropped (`| head -20`, `2>/dev/null`): /grep caps its own output."""
+    dropped (`| head -20`, `2>/dev/null`): /grep caps its own output.
+    On Windows a backslash is not an escape: `.1bcoder\\keep\\x\\log.txt` and an unquoted
+    `\\d+` reach grep as written (posix shlex made them `.1bcoderkeepxlog.txt` and `d+`;
+    ornith:9b repeated such a call until the agent stopped, exp19.2)."""
+    if windows is None:
+        windows = os.name == "nt"
     try:
         lx = shlex.shlex(arg_str, posix=True, punctuation_chars="|;&><")
         lx.whitespace_split = True
+        if windows:
+            lx.escape = ""
         tokens = list(lx)
     except ValueError:                      # an unbalanced quote: plain split
         tokens = arg_str.split()
@@ -249,7 +320,9 @@ def _grep_parse(arg_str: str) -> dict:
                 o["patterns"].append(val)
             else:
                 o["ignored"].append(t)
-        elif t.startswith("-") and len(t) > 1 and not rest:
+        # an option anywhere, as GNU grep takes it: gpt-oss wrote `/grep -R "RULES" -n src`
+        # and -n after the pattern was read as a path ("grep: -n: No such file")
+        elif t.startswith("-") and len(t) > 1:
             j = 1
             while j < len(t):
                 f = t[j]
@@ -453,6 +526,26 @@ def _note_store():
     return _NOTE_MOD
 
 
+_HELPSEARCH_MOD = None
+
+
+def _help_search():
+    """Lazy-load help_search.py (next to chat.py) — word search of /?."""
+    global _HELPSEARCH_MOD
+    if _HELPSEARCH_MOD is None:
+        try:
+            import help_search as _m
+        except ImportError:
+            import importlib.util
+            _p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "help_search.py")
+            _spec = importlib.util.spec_from_file_location("help_search", _p)
+            _m = importlib.util.module_from_spec(_spec)
+            sys.modules["help_search"] = _m
+            _spec.loader.exec_module(_m)
+        _HELPSEARCH_MOD = _m
+    return _HELPSEARCH_MOD
+
+
 _ADE_MOD = None
 _HERDR = None        # the herdr pane 1bcoder reports to (ade.Herdr), None outside herdr
 
@@ -474,24 +567,375 @@ def _ade():
     return _ADE_MOD
 
 
+class _Approval:
+    """One switch for the whole session: AUTO — every approval question is answered yes
+    by itself (what -y does); MANUAL — the person answers. Agents, scripts, /command and
+    flows all read it, live: switched while a run works, the next question follows it.
+
+    mode None = each run decides as before (-y, the agent file's auto_apply, a flow's own
+    headless agent); True / False = the person chose, for every run until changed.
+    stack = the run defaults (an agent, a script, a command applying), innermost last.
+
+    Switching: Alt+M, Shift+Tab or F2 while a run works (a key watcher listens only then, and
+    never while 1bcoder waits for typed input); at an approval question the answer `a`
+    (= yes, and auto from now on); /yes on | off | default at the prompt.
+
+    An approval question = one whose default is yes: "[Y/n…]" (capital Y), "[Enter] …",
+    "Continue? [y]es …". "[y/N]" (default no: a deletion) is never answered by itself, nor
+    a question after an interrupt or a failure ("retry?") — the person pressed Ctrl+C."""
+
+    KEYS = "Alt+M / Shift+Tab / F2"
+
+    def __init__(self):
+        self.mode = None
+        self.stack: list = []
+        self.switched = 0               # how many times the person switched
+        self._lock = threading.Lock()
+        self._paused = 0
+        self._thread = None
+        self._stop = threading.Event()
+        self._typeahead: list = []      # keys typed while a run worked — given to the next question
+        self._tty_saved = None
+
+    # ── the state ──────────────────────────────────────────────────────────────
+    def auto(self, default=None) -> bool:
+        if self.mode is not None:
+            return self.mode
+        if default is not None:
+            return bool(default)
+        return bool(self.stack[-1]) if self.stack else False
+
+    def set(self, value, quiet: bool = False):
+        self.mode = value
+        self.switched += 1
+        self.title()
+        if not quiet:
+            self.banner(lead="\n")
+
+    def toggle(self):
+        self.set(not self.auto())
+
+    def name(self) -> str:
+        return "AUTO" if self.auto() else "MANUAL"
+
+    def title(self):
+        """The mode in the console window's title, so it is seen at any moment."""
+        if self._interactive():
+            print(f"\033]0;1bcoder · MODE {self.name()}\007", end="", flush=True)
+
+    def banner(self, lead: str = ""):
+        """The mode, on a line of its own that stands out (reverse video)."""
+        if self.auto():
+            tag, what = f"{_YELL}\033[7m MODE: AUTO {_R}", "every [Y/n] question is answered yes by itself"
+        else:
+            tag, what = f"{_CYAN}\033[7m MODE: MANUAL {_R}", "you answer every [Y/n] question"
+        how = "" if self.mode is not None else f" {_DIM}(as the run says: -y / auto_apply){_R}"
+        print(f"{lead}{tag} {what}{how}  {_DIM}{self.KEYS} switches while a run works; "
+              f"'a' at a question = yes to all{_R}", flush=True)
+
+    def push(self, default):
+        """A run starts (agent, script, command, flow) with its own default."""
+        first = not self.stack
+        self.stack.append(bool(default))
+        if first:
+            self._start()
+            if self._thread:
+                print(f"{_DIM}[MODE {self.name()} — {self.KEYS} to switch]{_R}", flush=True)
+                self.title()
+            elif self._why_no_keys:
+                print(f"{_DIM}[MODE {self.name()} — keys not listened to: {self._why_no_keys}; "
+                      f"/yes on|off, or 'a' at a question]{_R}", flush=True)
+
+    def pop(self):
+        if self.stack:
+            self.stack.pop()
+        if not self.stack:
+            self._halt()
+
+    # ── questions ──────────────────────────────────────────────────────────────
+    @staticmethod
+    def _kind(prompt: str):
+        """The answer an approval question takes by itself, or None: not one."""
+        p = prompt or ""
+        low = p.lower()
+        if "interrupt" in low or "retry" in low or "fail" in low:
+            return None
+        if "[Y/n" in p:
+            return "y"
+        if "[Enter]" in p:
+            return ""
+        if re.search(r"continue\?\s*\[y\]es", low):
+            return "y"
+        return None
+
+    def answer_for(self, prompt: str):
+        """In AUTO: the answer to give for an approval question (printed), else None."""
+        if not self.auto():
+            return None
+        ans = self._kind(prompt)
+        if ans is None:
+            return None
+        lead = prompt[:len(prompt) - len(prompt.lstrip())]
+        print(f"{lead}{_YELL}[AUTO]{_R} {prompt.lstrip()}{ans or '⏎'}  {_DIM}(auto){_R}", flush=True)
+        return ans
+
+    def shown(self, prompt: str) -> str:
+        """An approval question asked by hand during a run: the mode in front of it."""
+        if self.stack and self._kind(prompt) is not None:
+            lead = prompt[:len(prompt) - len(prompt.lstrip())]
+            return f"{lead}{_CYAN}[MANUAL · {self.KEYS.split(' / ')[0]} → AUTO]{_R} {prompt.lstrip()}"
+        return prompt
+
+    def after_answer(self, prompt: str, ans: str) -> str:
+        """'a' at an approval question that has no [a] of its own = yes, and AUTO on."""
+        if ans.strip().lower() == "a" and self._kind(prompt) is not None and "[a]" not in prompt.lower():
+            self.set(True)
+            return "y" if self._kind(prompt) == "y" else ""
+        return ans
+
+    def take_typeahead(self) -> str:
+        with self._lock:
+            text, self._typeahead = "".join(self._typeahead), []
+        out = []
+        for ch in text:
+            if ch in ("\b", "\x7f"):
+                if out:
+                    out.pop()
+            elif ch >= " ":
+                out.append(ch)
+        return "".join(out)
+
+    # ── the key watcher (only while a run works, only at a console) ───────────
+    @staticmethod
+    def _interactive() -> bool:
+        try:
+            return sys.stdin.isatty() and sys.stdout.isatty() and not os.environ.get("BCODER_NO_KEYS")
+        except Exception:
+            return False
+
+    _why_no_keys = ""
+
+    def _start(self):
+        if self._thread:
+            return
+        if not self._interactive():
+            # said when a run starts, only where a person could read it
+            self._why_no_keys = ("BCODER_NO_KEYS is set" if os.environ.get("BCODER_NO_KEYS") else
+                                 "stdin is not a console" if sys.stdout.isatty() else "")
+            return
+        self._why_no_keys = ""
+        self._stop.clear()
+        self._raw(True)
+        self._thread = threading.Thread(target=self._loop, name="bcoder-keys", daemon=True)
+        self._thread.start()
+
+    def _halt(self):
+        if not self._thread:
+            return
+        self._stop.set()
+        self._thread.join(timeout=0.5)
+        self._thread = None
+        with self._lock:
+            self._raw(False)
+
+    class _Pause:
+        def __init__(self, owner):
+            self.o = owner
+
+        def __enter__(self):
+            with self.o._lock:
+                self.o._paused += 1
+                if self.o._paused == 1:
+                    self.o._raw(False)
+
+        def __exit__(self, *exc):
+            with self.o._lock:
+                self.o._paused -= 1
+                if self.o._paused == 0 and self.o._thread:
+                    self.o._raw(True)
+            return False
+
+    def paused(self):
+        """While 1bcoder (or a flow) waits for typed input the watcher keeps off the keys."""
+        return self._Pause(self)
+
+    def _raw(self, on: bool):
+        """POSIX: keys one by one (cbreak: Ctrl+C still interrupts) while the watcher
+        listens, the normal line mode back for typed input. Windows needs nothing."""
+        if os.name == "nt":
+            self._win_mode(on)
+            return
+        try:
+            import termios, tty
+            fd = sys.stdin.fileno()
+            if on and self._tty_saved is None:
+                self._tty_saved = termios.tcgetattr(fd)
+                tty.setcbreak(fd)
+            elif not on and self._tty_saved is not None:
+                termios.tcsetattr(fd, termios.TCSADRAIN, self._tty_saved)
+                self._tty_saved = None
+        except Exception:
+            self._tty_saved = None
+
+    # Windows: console key events (ReadConsoleInputW), not characters — there Alt+M is
+    # the key M with Alt (AltGr = Ctrl+Alt is not it: a letter of some layouts); with the VT
+    # input mode a terminal turns on, Shift+Tab / F2 come as ESC sequences, so it is off
+    # while the watcher listens.
+    _win_saved = None
+
+    @staticmethod
+    def _win_handle():
+        import ctypes
+        return ctypes.windll.kernel32.GetStdHandle(-10)          # STD_INPUT_HANDLE
+
+    def _win_mode(self, on: bool):
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32, h = ctypes.windll.kernel32, self._win_handle()
+            if on and self._win_saved is None:
+                mode = wintypes.DWORD()
+                if k32.GetConsoleMode(h, ctypes.byref(mode)):
+                    self._win_saved = mode.value
+                    k32.SetConsoleMode(h, mode.value & ~0x200)  # ENABLE_VIRTUAL_TERMINAL_INPUT
+            elif not on and self._win_saved is not None:
+                k32.SetConsoleMode(h, self._win_saved)
+                self._win_saved = None
+        except Exception:
+            self._win_saved = None
+
+    @staticmethod
+    def _is_switch(vk: int, alt: bool, ctrl: bool, shift: bool) -> bool:
+        return ((vk == 0x4D and alt and not ctrl) or vk == 0x71             # Alt+M, F2
+                or (vk == 0x09 and shift))                                 # Shift+Tab
+
+    def _poll_windows(self) -> bool:
+        import ctypes
+        from ctypes import wintypes
+
+        class KEY(ctypes.Structure):
+            _fields_ = [("down", wintypes.BOOL), ("repeat", wintypes.WORD), ("vk", wintypes.WORD),
+                        ("scan", wintypes.WORD), ("ch", wintypes.WCHAR), ("ctrl", wintypes.DWORD)]
+
+        class _EV(ctypes.Union):
+            _fields_ = [("key", KEY), ("_pad", ctypes.c_byte * 16)]
+
+        class REC(ctypes.Structure):
+            _fields_ = [("type", wintypes.WORD), ("ev", _EV)]
+
+        k32, h = ctypes.windll.kernel32, self._win_handle()
+        n = wintypes.DWORD()
+        if not k32.GetNumberOfConsoleInputEvents(h, ctypes.byref(n)) or not n.value:
+            return False
+        recs = (REC * n.value)()
+        got = wintypes.DWORD()
+        if not k32.ReadConsoleInputW(h, recs, n.value, ctypes.byref(got)):
+            return False
+        hit = False
+        debug = os.environ.get("BCODER_KEYS_DEBUG")
+        text = ""
+        for r in recs[:got.value]:
+            if r.type != 1 or not r.ev.key.down:                  # KEY_EVENT, pressed
+                continue
+            k = r.ev.key
+            alt, ctrl, shift = bool(k.ctrl & 0x03), bool(k.ctrl & 0x0C), bool(k.ctrl & 0x10)
+            if debug:
+                print(f"[keys] vk=0x{k.vk:02X} ch={k.ch!r} alt={alt} ctrl={ctrl} shift={shift}", flush=True)
+            if self._is_switch(k.vk, alt, ctrl, shift):
+                hit = True
+            elif k.ch:
+                text += k.ch
+        for seq in ("\x1bm", "\x1bM", "\x1b[Z", "\x1bOQ", "\x1b[12~"):   # the same keys as VT text
+            if seq in text:
+                hit = True
+                text = text.replace(seq, "")
+        text = re.sub(r"\x1b(\[[0-9;]*[A-Za-z~]|O.)?", "", text)
+        self._typeahead.extend(text)
+        return hit
+
+    def _loop(self):
+        while not self._stop.is_set():
+            hit = False
+            with self._lock:
+                if not self._paused:
+                    try:
+                        hit = self._poll()
+                    except Exception:
+                        hit = False
+            if hit:
+                self.toggle()
+            self._stop.wait(0.05)
+
+    def _poll(self) -> bool:
+        """Read the keys pressed so far: True when the switch key was among them; the
+        other typed characters are kept for the next question (arrows etc. dropped)."""
+        hit = False
+        if os.name == "nt":
+            return self._poll_windows()
+        import select
+        fd = sys.stdin.fileno()
+        data = b""
+        while select.select([fd], [], [], 0)[0]:
+            chunk = os.read(fd, 64)
+            if not chunk:
+                break
+            data += chunk
+        if not data:
+            return False
+        text = data.decode("utf-8", "replace")
+        for seq in ("\x1bm", "\x1bM", "\x1b[Z", "\x1bOQ", "\x1b[12~"):   # Alt+M, Shift+Tab, F2 (two)
+            if seq in text:
+                hit = True
+                text = text.replace(seq, "")
+        text = re.sub(r"\x1b(\[[0-9;]*[A-Za-z~]|O.)?", "", text)
+        self._typeahead.extend(text)
+        return hit
+
+
+_APPROVAL = _Approval()
+
+
+def _approval_builtin_input(prompt: str = "") -> str:
+    """builtins.input while a flow runs: its approval questions follow the mode, and the
+    key watcher keeps off the keys while it waits."""
+    auto = _APPROVAL.answer_for(prompt)
+    if auto is not None:
+        return auto
+    with _APPROVAL.paused():
+        pre = _APPROVAL.take_typeahead()
+        print(_APPROVAL.shown(prompt) + pre, end="", flush=True)
+        ans = pre + _ORIG_INPUT("")
+    return _APPROVAL.after_answer(prompt, ans)
+
+
+import builtins as _builtins
+_ORIG_INPUT = _builtins.input
+
+
 def _input(prompt: str = "", none_on_eof: bool = False) -> str:
     """sys.stdin.readline() wrapper — bypasses pyreadline3 on Windows so special
     characters (@, >, ~, `, < etc.) are not swallowed at the prompt.
     none_on_eof: None when nothing came back, not even a line break — EOF, or Ctrl+C
-    on Windows, where readline returns "" first and the KeyboardInterrupt follows."""
+    on Windows, where readline returns "" first and the KeyboardInterrupt follows.
+    An approval question in AUTO mode (_APPROVAL) is answered without the keyboard."""
+    auto = _APPROVAL.answer_for(prompt)
+    if auto is not None:
+        return auto
     if _HERDR:   # waiting at the main prompt = idle, at any other question = blocked
         _HERDR.set("idle" if prompt in ("> ", "··· ") else "blocked")
-    print(prompt, end="", flush=True)
-    try:
-        line = sys.stdin.readline()
-        if none_on_eof and not line:
-            return None
-        return line.rstrip("\n")
-    except (EOFError, KeyboardInterrupt):
-        raise
-    finally:
-        if _HERDR:
-            _HERDR.set("working")
+    with _APPROVAL.paused():
+        pre = _APPROVAL.take_typeahead()
+        print(_APPROVAL.shown(prompt) + pre, end="", flush=True)
+        try:
+            line = sys.stdin.readline()
+            if none_on_eof and not line and not pre:
+                return None
+            return _APPROVAL.after_answer(prompt, pre + line.rstrip("\n"))
+        except (EOFError, KeyboardInterrupt):
+            raise
+        finally:
+            if _HERDR:
+                _HERDR.set("working")
 
 
 
@@ -548,7 +992,8 @@ def _multiline_input(default: str = "") -> tuple:
               " · /save [file] to save · Ctrl+T or /prompt [name] to save as /prompt"
               " · Ctrl+C to cancel]")
         try:
-            text = _pt_prompt('··· ', multiline=True, key_bindings=kb, default=default)
+            with _APPROVAL.paused():         # the key watcher keeps off the editor's keys
+                text = _pt_prompt('··· ', multiline=True, key_bindings=kb, default=default)
         except KeyboardInterrupt:
             print()
             return "", None
@@ -884,21 +1329,21 @@ PROFILES_FILE        = os.path.join(BCODER_DIR, "profiles.txt")
 GLOBAL_PROFILES_FILE = os.path.join(HOME_BCODER_DIR, "profiles.txt")
 
 DEFAULT_AGENT_TOOLS = [
-    "read", "readln", "tree", "find", "grep", "insert_code", "save_code", "fim", "ls", "mkdir",
+    "read", "readln", "tree", "find_file", "grep", "insert_code", "save_code", "fim", "ls", "mkdir",
+    "replace_def", "add_def",
     "note list", "note term", "note search",
 ]
 
 DEFAULT_AGENT_TOOLS_ADVANCED = [
     "read", "run", "insert_code", "save_code", "bkup", "diff", "patch_code",
-    "tree", "find", "grep", "ls", "mkdir",
-    "map index", "map find", "map idiff", "map diff", "map trace", "map keyword",
+    "replace_def", "add_def",
+    "tree", "find_file", "grep", "ls", "mkdir", "search_code",
     "note list", "note term", "note search",
     "help",
 ]
 
 DEFAULT_AGENT_TOOLS_ASK = [
-    "read", "readln", "tree", "find", "grep", "ls",
-    "map index", "map find", "map trace", "map keyword",
+    "read", "readln", "tree", "find_file", "grep", "ls", "search_code",
     "note list", "note term", "note search",
 ]
 
@@ -988,12 +1433,10 @@ When done, write a plain text answer or plan. Do not write any ACTION when done.
 
 Strategy:
 1. If project structure is not yet in context use ACTION: /tree
-2. To locate relevant identifiers use ACTION: /map find \keyword  (single word, no quotes)
-3. To find real code identifiers from a phrase use ACTION: /map keyword extract phrase -f -c  (no quotes)
-4. To search file content use a single keyword e.g. ACTION: /find keyword -c
-   or search like grep, e.g. ACTION: /grep -rn "some text" src
-5. To read specific sections use ACTION: /read file start-end
-6. Stop when you have enough to answer
+2. To find the files a task is about use ACTION: /search_code <words of the task>  (meaning, task history and code identifiers together; if it says there is no index here, use /grep)
+3. To search file content use ACTION: /grep keyword
+4. To read specific sections use ACTION: /read file start-end
+5. Stop when you have enough to answer
 
 Never edit files. Output a clear report or plan when done.
 
@@ -1042,6 +1485,21 @@ Commands
           /tree src/java/com -d 6
           /tree static ctx
 
+/find_file <part of a name>
+    Find files whose name contains the text (case-insensitive, regex allowed). Alias of /find -f -i.
+    e.g.  /find_file config
+          /find_file \\.sql$
+
+/search_code <task text>
+    Find the files a task is about: a ranked list of files, each with why it was found.
+    How: magura triangulate on this folder — meaning (.simargl task index),
+    task history (.gamayun), code identifiers (.svitovyd map), the glossary and the project's own words
+    (.boyan), fused; each file with how many of the sources found it and why. Uses whichever this folder
+    has; with none of them (or neither magura nor simargl installed) it searches 1bcoder's own code map
+    instead, building it once (/map index): words → code identifiers → the files defining them. Quotes
+    and -flags in the words are dropped; magura gets them as one argument, without a shell.
+    e.g.  /search_code dbt templater fails on ephemeral models
+
 /ls [path]
     List a directory's contents (files and subdirectories), one level deep.
     Skips noisy directories (.git, node_modules, __pycache__, etc. — same
@@ -1050,7 +1508,7 @@ Commands
           /ls src
 
 /mkdir <path> [path2 ...]
-    Create a directory, including any missing parent directories.
+    Create an empty directory, including any missing parent directories (/save_code makes a file's folders itself).
     No error if it already exists. Pure Python (os.makedirs) — behaves the
     same on Windows and Linux, unlike /run mkdir/md.
     e.g.  /mkdir tests
@@ -1067,7 +1525,7 @@ Commands
     e.g.  /find MyClass
           /find user_id -c -i
           /find config --ext py ctx
-          /find \.connect\( -c
+          /find \\.connect\\( -c
 /grep [-i] [-l] [-c] [-v] [-w] [-F|-E] [--include=GLOB] <pattern> [path ...]
     Search file contents like grep -rn: prints path:line:text, recursive, line numbers.
     Pure Python, so the same on Windows. Quoted patterns, combined flags (-rni),
@@ -1076,6 +1534,16 @@ Commands
     e.g.  /grep -rn "Sonar-Version" server
           /grep -il validation server/sonar-web/src/main/js/apps/create
           /grep -E "setHeader|getHeader" --include=*.java .
+/tail <file> [N]
+    The last N lines (default 40) of a file - a log - with their line numbers; a progress
+    bar's \\r rewrites shown as their last state, a run of one line shown once ("x37").
+    e.g.  /tail .1bcoder/keep/exp17_9/log.txt 60
+/drain <job | log file> [T<n>] [--top N]
+    The structure of a log (alias of /flow keep drain): its kinds of lines (templates:
+    numbers, paths, quoted text masked) with counts and line ranges, a slot's few values
+    counted ({hit@<n>=<n> x39 | skipped x1}), phases, and what was seen once or twice.
+    T<n> = the lines of one template. Read incrementally: a growing log is read once.
+    e.g.  /drain exp17_9        /drain run.log T3
 /find <term1> [term2 ...] -r [--ext <ext>]
     Ranked search using BM25 (in-memory FTS5). Returns top-10 files by relevance.
     Terms are space- or comma-separated. No regex — plain keyword matching.
@@ -1094,12 +1562,21 @@ Commands
           /read {{find_files}}
 
 /readln <file> [file2 ...] [start-end]
-    Same as /read but includes line numbers (useful for /patch and /fix).
+    Read file(s) with a line number in front of each line.
+    Useful for /patch and /fix.
     Files can be space- or comma-separated.
     e.g.  /readln main.py
           /readln models.py 40-60
           /readln {{find_files}}
 
+/smartread <file> [file2 ...] <N> [mode] [-- <query>]
+                         Read the part of each file worth reading for the query, within N tokens,
+                         with no LLM call: the lines BM25 (dp: packed by a knapsack) finds for the
+                         query, the central lines (TextRank), and their votes. mode: votes (default:
+                         lines 2-3 selectors agree on, then the rest of the budget), block, blocks2,
+                         blocks3 (1-3 runs of consecutive lines), bm25, dp, tr, rs (random). A file
+                         within N is read whole. The query: text after --, else the last question.
+                         e.g. /smartread src/sqlfluff/core/default_config.cfg 200 -- AL06 max_alias_length
 /view [--keep] <image> [image2 ...] [prompt]
     Inject image(s) for multimodal models (qwen2-vl, llava, moondream, etc.).
     Supported formats: png jpg jpeg gif webp bmp.
@@ -1147,9 +1624,9 @@ Commands
     e.g.  /edit main.py 1-4 code
 
 /edit_code <file> [line|start-end]
-    Same as /edit ... code, without the 'code' keyword — always applies
-    the last AI reply's code block. Prefer this over /edit ... code in
-    agents (nothing to forget).
+    Write the ``` block of the last reply over the given lines (no lines: over the whole file).
+    = /edit ... code, without the 'code' keyword; prefer it in agents
+    (nothing to forget).
     e.g.  /edit_code main.py
           /edit_code main.py 312
           /edit_code main.py 1-4
@@ -1166,10 +1643,54 @@ Commands
           /insert config.py 1 import os
 
 /insert_code <file> <line>
-    Same as /insert <file> <line> code, without the 'code' keyword —
-    always inserts the extracted code block. Prefer this over
-    /insert ... code in agents (nothing to forget).
+    Insert the ``` block of the last reply before line N; the rest of the file stays.
+    = /insert <file> <line> code, without the 'code' keyword; prefer it in
+    agents (nothing to forget).
     e.g.  /insert_code main.py 14
+
+/watch [<file> ...] | /watch clear [<file> ...]
+    Keep files current in every request: before each message to the model (chat and
+    agent) their content is read from disk and put in front of the last message —
+    never stored in the context, so no old copies pile up. Bare /watch lists them;
+    /watch clear drops all, /watch clear <file> one (a file named clear: ./clear).
+    In an agent: --watch (agent file: watch = true) watches every file the agent
+    reads or changes; its /read then answers with one line, the content comes with
+    the next request — always the whole file (a line range is a guess without a map).
+    e.g.  /watch calc.py test_calc.py
+          /agent codex --watch fix the failing test
+
+/yes [on | off | default]
+    Who answers the [Y/n] questions (run this step? execute this action? apply? add
+    to context?) in agents, scripts, /command and flows: on = AUTO, each is answered
+    yes by itself (what -y does), off = MANUAL, you answer each, default = each run as
+    it says (-y, the agent's auto_apply). Bare /yes shows the mode.
+    While a run works, Alt+M (or Shift+Tab, F2) switches AUTO <-> MANUAL: a line MODE: AUTO /
+    MODE: MANUAL, the window title, and every question shows [AUTO] / [MANUAL] in
+    front of it; the next question follows the switch.
+    BCODER_KEYS_DEBUG=1 prints each key the watcher reads. At a question, `a` = yes and AUTO from now on. Never answered by
+    itself: a default-no question ([y/N], a deletion) and a retry after an interrupt.
+    The mode stays for the session.
+    e.g.  /yes on
+          /script apply -y plan.txt     (then Alt+M to stop and check each step)
+
+/replace_def <file> [name|line]
+    Replace one function, method, class (or tag) in <file> with the first ```
+    block of the last reply: the whole new definition, first line to last.
+    The old one is found by the name on the block's first line (or the name /
+    line given); its end by its braces, tags, indentation or `end`; the new
+    text must open and close as many brackets as the old. Any language.
+    e.g.  /replace_def src/calc.py
+          /replace_def src/calc.py divide      (the block renames it)
+          /replace_def src/A.java 120          (two definitions share the name)
+
+/add_def <file> [after]
+    Add the first ``` block of the last reply (new functions, methods, classes)
+    right after the definition <after> (a name or a line), at its indentation;
+    without <after>, after the last function at the outermost level (in a class:
+    after its last method; before a Python __main__ block); with no function in
+    the file, at its end — refused there when the file ends with a closing line.
+    e.g.  /add_def src/calc.py
+          /add_def src/calc.py divide
 
 /fix <file> [start-end] [hint]
     AI proposes one-line fix. Shows diff before applying.
@@ -1178,6 +1699,7 @@ Commands
           /fix main.py 2-2 wrong operator
 
 /fim <file> [line or start-end] [-w N] [hint]
+    Fill in the middle: give the file, the line(s) to change and what to change; the model rewrites only those lines.
     FIM-based fix. Marks the line(s), passes file to model, diffs the result.
     Isolated call — only the hint on this line reaches the model, nothing else
     from the conversation. Use /fim when you can give a full, detailed instruction
@@ -1195,6 +1717,7 @@ Commands
           /fim routes/alerts.py create endpoints for reporting an alert   (file doesn't exist yet)
 
 /fimctx <file> [line or start-end] [-w N] [hint]
+    Fill in the middle: give the file, the line(s) to change and what to change; the model rewrites only those lines and also sees this conversation, so a short description is enough.
     Same as /fim, but also injects the full currently-active conversation into the
     call: the agent's own turn history when run inside /agent, otherwise the main
     chat. Use this when a short hint is enough because the model already discussed
@@ -1214,9 +1737,9 @@ Commands
     e.g.  /patch main.py code
 
 /patch_code <file>
-    Same as /patch <file> code, without the 'code' keyword — always
-    applies the SEARCH/REPLACE block from the last AI reply. Prefer this
-    over /patch ... code in agents (nothing to forget).
+    Apply the SEARCH/REPLACE block of the last reply: only the SEARCH text is replaced.
+    = /patch <file> code, without the 'code' keyword; prefer it in agents
+    (nothing to forget).
     e.g.  /patch_code main.py
 
 /run <command>
@@ -1241,14 +1764,16 @@ Commands
           /save @/r1.txt @/r2.txt code  -> pick dir once, save two files there
 
 /save_code <file> [file2 ...] [mode]
-    Same as /save <file> ... code, without the 'code' keyword — always
-    extracts and saves the code block(s). Same file/mode syntax as /save
-    above. Prefer this over /save ... code in agents (nothing to forget).
+    Save the ``` block of the last reply as the file (missing folders are created): the whole file is overwritten.
+    Several files: block 1 -> file 1, block 2 -> file 2. Modes as /save above
+    (-ab / -aa append instead of overwrite). = /save <file> ... code, without
+    the 'code' keyword; prefer it in agents (nothing to forget).
     e.g.  /save_code main.py
           /save_code index.html style.css
           /save_code main.py -ab
           /save_code @/result.txt    -> pick dir with @/, save chosen_dir/result.txt
 /save_code  (no file argument)
+    Save each ``` block that names its file (```python main.py) as that file: each file is overwritten.
     Auto-detect mode: a fence can name its own file on the opening ``` line
     — ```python main.py, ```python:main.py, or bare ```main.py (a language
     tag alone, e.g. ```python, or a bare ``` does not count as a name).
@@ -1258,6 +1783,7 @@ Commands
           /save_code -ab           -> same auto-detect, mode applies to all
 
 /write
+    No arguments. Save the next ``` block naming its file (```python main.py) as that file: overwritten.
     No arguments, ever. Saves the NEXT not-yet-consumed NAMED code fence from
     the current AI reply (same naming rule as /save_code's auto-detect: a
     fence names itself on its opening ``` line) to the file named in its own
@@ -1304,7 +1830,9 @@ Commands
                                     Cleared automatically once a run reaches the end of the script.
                                     /script run always starts fresh regardless of a saved #POS.
 /script create [path]          Create a new empty script.
-/script create ctx [path]      Create script from this session's command history.
+/script create ctx [path]      Create script from this session's commands and questions.
+/script create ctx <path> --from <saved ctx>   Rebuild the script from a saved context (lossy:
+                               the /agent line and /tree's arguments are not in it — marked # lines).
     Records all /read /edit /fix /patch /run /save /bkup /map /model /host commands typed so far.
     Session-only commands (/ctx /clear /script /help /init /exit) are excluded.
     e.g.  /script create
@@ -1330,7 +1858,7 @@ Commands
           /script apply -y collect.txt
           /script apply fix-fn.txt file=calc.py range=1-4
           GATE: expr_gate('int({{i}}) <= 0') > :LOOP
-          GATE: pattern-gate('select \*', 'use explicit columns') > :FIX_QUERY
+          GATE: pattern-gate('select \\*', 'use explicit columns') > :FIX_QUERY
     Note: expr_gate is for clean numbers/tokens only — {{var}} substitutes as raw text with no
     quoting, so splicing freeform LLM text into an eval'd expression breaks on the reply's own
     spaces/quotes/colons and always FAILs regardless of content. For any check on freeform text,
@@ -1426,11 +1954,11 @@ Multi-line input (the prompt, scripts, commands):
           # find all 3-digit numbers
           /proc run regexp-extract \b[0-9]{3}\b
           # extract function names (unique, capture group 1)
-          /proc run regexp-extract "def (\w+)\(" -g 1 -u
+          /proc run regexp-extract "def (\\w+)\\(" -g 1 -u
           # find class names case-insensitive, no duplicates
-          /proc run regexp-extract \b[A-Z]\w+Service\b -u -i
+          /proc run regexp-extract \b[A-Z]\\w+Service\b -u -i
           # collect all .py file paths mentioned
-          /proc run regexp-extract [\w./\\-]+\.py -u
+          /proc run regexp-extract [\\w./\\-]+\\.py -u
           # render last reply as Markdown in terminal (requires: pip install rich)
           /proc run md
           # render last reply as Markdown + LaTeX + Mermaid in browser
@@ -1582,7 +2110,7 @@ Multi-line input (the prompt, scripts, commands):
 /var del <name>             Remove a variable.
     Variables expand as {{name}} in any command, script step, or agent prompt.
     Plan apply merges session vars as defaults; explicit key=value params override them.
-    e.g.  /proc run regexp-extract [\w./\\-]+\.py -u
+    e.g.  /proc run regexp-extract [\\w./\\-]+\\.py -u
           /var set file_list matches
           /script apply -y fix-fn.txt
           /read {{file_list}}
@@ -1680,12 +2208,15 @@ Output capture operators (work with any command — LLM reply, tool, proc):
 /ctx clear view [N|all]        Strip base64 from oldest N (default 1) image messages.
 /ctx clear view last [N|all]   Strip base64 from newest N image messages.
 /ctx cut                 Remove oldest messages until context fits within the limit.
+/ctx cut <n>             Remove the N oldest messages (from the start), whatever the size.
 /ctx compact             Ask AI to summarize the conversation, then replace context with the summary.
 /ctx compact <N>         Summarize last N messages in place, replace them with one compact block.
 /ctx compact savepoint   Summarize only messages since the savepoint, replace them with summary.
 /ctx compact profile: <name>            Use external model (from profile) for summarization.
 /ctx compact savepoint profile: <name>  External model + savepoint scope.
-/ctx save <name>         Save full conversation context to .1bcoder/ctx/<name>.txt
+/ctx save <name>         Save full conversation context to .1bcoder/ctx/<name>.txt, and beside it
+                         <name>.script.txt: the commands and questions that built it (/script run it
+                         to build the context again — another model, changed code).
                          If <name> has a path separator, saves to that exact location.
 /ctx load <file>         Restore context from a saved file (appends to current context).
                          If <file> has no path, looks in .1bcoder/ctx/ automatically.
@@ -1742,6 +2273,13 @@ Output capture operators (work with any command — LLM reply, tool, proc):
 /param clear            Remove all params and reset timeout to default (120s).
     Model params: temperature (0.0–2.0), top_p (0.0–1.0), top_k, num_predict, seed, stop, enable_thinking
     Connection:   timeout <seconds>  — HTTP read timeout (increase for slow/large-context models)
+    Runaway replies (off unless set; never sent to the model):
+                  token_timeout <s>  — once the reply has begun, at most <s> seconds for the next token,
+                                       else it stops ("[stopped: no new token for <s> s]")
+                  loopcheck <chars>  — stop when the reply's last <chars>+ characters repeat one piece
+                                       3+ times (beginbeginbegin…, or a block of lines; digits count as one
+                                       digit, so growing counters still repeat); the reply is cut after the
+                                       first repeat. e.g. 2000 (a long table of like rows can trip it)
     e.g.  /param temperature 0.2
           /param enable_thinking false
           /param seed 42
@@ -2016,6 +2554,25 @@ Note: /switch always keeps the conversation context (-sc).
           /agent advance refactor the auth module
           /agent dbsearcher find all users created this week
     Direct command syntax also works: /dbsearcher find all users created this week
+/agent ... --preplan / --done      (also /ask; in an agent file: preplan = true, done = true)
+    --done     a plan step stays until the reply has a line "DONE: <conclusion>" (capitals,
+               line start; not counted in a reply that also has an ACTION — it would be a
+               guess made before the result); at most 4 turns per step, then the loop moves on. Without ACTION
+               and without DONE the agent is reminded of the step. The conclusions are listed
+               at the end and go into [s]ummary.
+               A DONE also needs an ACTION run since the last DONE (a conclusion from a look,
+               not from the model's head); without one the step stays.
+    --soft     with --done: a DONE without any ACTION is taken, marked [no evidence].
+    --preplan  turn 1: the agent writes a numbered pre-plan (3-5 items) and may start with
+               ACTION; its items become the first steps, the given plan follows. Implies --done.
+               The plan is then shown with  [1] go on  [2] edit  [3] no plan  (Enter = 1): 2 opens
+               it in the /text editor (Ctrl+D to go on, Ctrl+C keeps it), 3 drops the steps;
+               turn 1's ACTION runs after that.
+    [p]lan     edit the steps still to do: at every agent stop (next to [s]/[a]/[n]/[c]: it goes
+               on with the new steps) and after Ctrl+C during a reply ([Y/n/q] or [p]lan). Done
+               steps show as # lines. Not for plans whose steps span several lines (file chunks).
+    e.g.  /ask --preplan how is the port configured
+          /agent coder --done fix the login bug plan: reproduce, find the cause, fix, test
 /agent [-t N] [-y] <task> [plan: step1, step2, ...] [file: steps.md]
     Run the default agent. The model uses tools to complete the task.
     The agent prompt instructs the model to emit one ACTION per turn.
@@ -2048,7 +2605,7 @@ Note: /switch always keeps the conversation context (-sc).
 /proj set <key>              Set active project — creates .1bcoder/projects/<key>/ with project.txt.
 /proj status                 Show active project name and project.txt contents.
 /proj list                   List all projects (newest first). Active project marked with *.
-/proj save <file>            Save current ctx to .1bcoder/projects/<key>/<file>.
+/proj save <file>            Save current ctx to .1bcoder/projects/<key>/<file> (+ its .script.txt recipe).
 /proj load <file>            Load ctx file from active project (resolves path automatically).
 /proj show                   List ctx files in active project (newest first).
 /proj find <term> [-f|-c]    Search all projects. -f fast: project.txt + filenames (default).
@@ -2105,18 +2662,149 @@ Note: /switch always keeps the conversation context (-sc).
 /help <command> ctx     Same but also inject the text into AI context.
 /help all ctx           Inject the entire help reference into AI context — then ask the model anything about available commands.
 
-/doc list               List documentation articles in doc/.
+/? <words> [ctx]        Search all help by words (BM25, no LLM call): this reference, flows, procs,
+                        agents, scripts, commands, rubrics, teams, doc/*.md. Lists the top 10 and
+                        asks which to open: numbers by space or comma (2 3,5), Enter for none;
+                        ctx adds the opened articles to the context.
+/? <N ...> [ctx]        Open articles of the last search again.
+    e.g.  /? how to split a big file into tasks
+          /? gate retry ctx
+          /? 2,5 ctx
+
+/doc list              List documentation articles in doc/.
 /doc <name>             Show article rendered as Markdown.
 /doc <name> raw         Show article as plain text.
 /doc <name> ctx         Add article to AI context.
 
 /exit           Quit.
 
-/help all ctx   Inject the entire help reference into AI context — then ask the model anything about available commands.
-
 Ctrl+C      - interrupt AI response mid-stream.
 Enter       - submit message.
 """
+
+
+# What an agent's tool list shows for a command instead of its HELP_TEXT line: a list of
+# flags is copied by small models onto every other search command ("/search_code x -c").
+_AGENT_HELP = {
+    "grep": ["/grep <pattern> [path ...]",
+             "    Standard grep: recursive, with line numbers; the usual grep options work."],
+    "replace_def": ["/replace_def <file>",
+                    "    Rewrite one function: write the whole new function in a ``` block, then this."],
+    "add_def": ["/add_def <file>",
+                "    Add a new function: write it in a ``` block, then this."],
+    # only the form with a file name: qwen3.5 wrote /save_code with no name seven times after
+    # seeing "/save_code (no file argument)" in its tools (exp15.3); the no-name form stays for people
+    # the log tools of /agent keep_process (the commands themselves are for people too)
+    "tail": ["/tail <file> [N]",
+             "    The last N lines of a log file (default 40), with line numbers."],
+    "drain": ["/drain <job or log file> [T<n>]",
+              "    The kinds of lines in a log, how often and where (T<n>: the lines of one kind); "
+              "a kind seen once or twice is listed as rare."],
+    # keep_status / keep_list: aliases of /flow keep status / list, declared in the agent file
+    # (a one-word tool: a small model copies "/flow keep status" badly, and splits it)
+    "keep_status": ["/keep_status <job>",
+                    "    What Python measured about a job: running or ended (exit code), progress and "
+                    "time left, how long it has been quiet, the log's structure, the last lines."],
+    "keep_list": ["/keep_list",
+                  "    Every job: its name, state, progress, how long it has been quiet."],
+    "save_code": ["/save_code <file>",
+                  "    Save the ``` block of the last reply as the file (missing folders are created): "
+                  "the whole file is overwritten. Always give the file name."],
+}
+
+
+_DIGIT_RUN = re.compile(r"\d+")
+
+
+def _loop_cut(text: str, min_len: int, repeats: int = 3, max_period: int = 2500):
+    """Where a reply began repeating itself: the index in `text` to cut at (the end of the repeated
+    unit's first time), or None. The unit is any text - 'begin' in beginbeginbegin, or a block of
+    lines; the stretch must be >= min_len characters and >= `repeats` units long. A run of digits
+    counts as one character: a counter that grows (/readln 1-10 ... 111-120) still repeats."""
+    if not min_len or len(text) < min_len:
+        return None
+    parts, orig, i = [], [], 0                # the masked text, and each masked char's place in text
+    for mo in _DIGIT_RUN.finditer(text):
+        s, e = mo.span()
+        parts.append(text[i:s])
+        orig.extend(range(i, s))
+        parts.append("0")
+        orig.append(s)
+        i = e
+    parts.append(text[i:])
+    orig.extend(range(i, len(text)))
+    orig.append(len(text))
+    m = "".join(parts)
+    n = len(m)
+    if n < min_len:
+        return None
+    for p in range(1, min(max_period, n // repeats) + 1):
+        need = max(min_len, repeats * p)
+        if need > n:
+            break
+        if m[n - need:n - p] == m[n - need + p:n]:      # the last `need` characters have period p
+            k = n - need
+            while k > 0 and m[k - 1] == m[k - 1 + p]:     # back to where the repeating began
+                k -= 1
+            return orig[k + p]
+    return None
+
+
+def _guarded_lines(resp, gap: float, state: dict):
+    """resp.iter_lines(), but once a line has come, at most `gap` seconds for the next one; then
+    the response is closed (the server stops generating), state["stopped"] = "gap" and the lines
+    end. gap falsy = resp.iter_lines() as it is. The first line still waits by the request's own
+    timeout (prompt processing can be long)."""
+    if not gap:
+        yield from resp.iter_lines()
+        return
+    import queue
+    import threading
+    q: "queue.Queue" = queue.Queue()
+    end = object()
+
+    def pump():
+        try:
+            for line in resp.iter_lines():
+                q.put(line)
+        except Exception as e:                      # noqa: BLE001 - handed to the reader
+            q.put(e)
+        finally:
+            q.put(end)
+    threading.Thread(target=pump, daemon=True).start()
+    first = True
+    while True:
+        try:
+            item = q.get(timeout=None if first else gap)
+        except queue.Empty:
+            state["stopped"] = "gap"
+            try:
+                resp.close()
+            except Exception:                       # noqa: BLE001
+                pass
+            return
+        if item is end:
+            return
+        if isinstance(item, Exception):
+            raise item
+        first = False
+        yield item
+
+
+def _overwrite_diff(path: str, old: str, new: str, limit: int = 60) -> str:
+    """The unified diff of an overwritten file: every removed line in full (what was lost),
+    then the added ones up to `limit` lines in all."""
+    lines = list(difflib.unified_diff(old.splitlines(), new.splitlines(), fromfile=f"{path} (before)",
+                                      tofile=f"{path} (now)", lineterm="", n=1))
+    if len(lines) <= limit:
+        return "\n".join(lines)
+    kept, extra = [], 0
+    for l in lines:
+        if l.startswith("-") or len(kept) < limit:
+            kept.append(l)
+        else:
+            extra += 1
+    return "\n".join(kept) + f"\n... {extra} more line(s) of the diff"
 
 
 def get_help_list(tools_list: list) -> str:
@@ -2149,6 +2837,9 @@ def get_help_list(tools_list: list) -> str:
     seen      = set()
 
     for tool in tools_list:
+        if tool in _AGENT_HELP:                    # a short agent signature instead of every flag
+            result += _AGENT_HELP[tool] + [""]
+            continue
         pat = re.compile(r'^/' + re.escape(tool.lstrip('/')) + r'(\s|$)')
         for i, line in enumerate(all_lines):
             if not pat.match(line) or line in seen:
@@ -2588,6 +3279,24 @@ def _extract_all_code_blocks(text):
     return [content for _fn, content in _extract_named_code_blocks(text)]
 
 
+def _blocks_before_action(reply: str, user_input: str):
+    """The code blocks a command means: those written before its own ACTION line in the
+    reply (``ACTION: /replace_def calc.py``) — a model quotes the old code first and
+    writes the new code right before the ACTION (exp15.3: qwen3.5 quoted the broken
+    calc.py, then the fixed one; /replace_def took the quote). (blocks, True) when the
+    ACTION line was found, else (every block of the reply, False)."""
+    words = user_input.split()
+    if words:
+        pat = re.compile(r"(?m)^[ \t]*(?i:ACTION):[ \t]*" + re.escape(words[0])
+                         + (r"[ \t]+" + re.escape(words[1]) if len(words) > 1 else "") + r"(?=\s|$)")
+        m = pat.search(reply or "")
+        if m:
+            before = _extract_all_code_blocks(reply[:m.start()])
+            if before:
+                return before, True
+    return _extract_all_code_blocks(reply or ""), False
+
+
 def _copy_to_clipboard(text: str) -> None:
     """Copy text to system clipboard (Windows / macOS / Linux)."""
     import subprocess, sys
@@ -2926,6 +3635,70 @@ def _continues(line: str) -> tuple:
     if s.endswith(" \\t"):
         return s[:-3].rstrip(), "edit"
     return s, None
+
+
+def recipe_lines(entries: list) -> list:
+    """Session history -> script lines. A command as it is (one of several lines goes on
+    with " \\"); a question as it is, or as a <<< … >>> block when it spans lines or a script
+    would read it as something else (a # comment, a :LABEL, a GATE:, a line that goes on)."""
+    out = []
+    for e in entries:
+        e = e.rstrip()
+        if not e.strip():
+            continue
+        if e.startswith("/"):
+            lines = e.split("\n")
+            out += [l + " \\" for l in lines[:-1]] + [lines[-1]]
+        elif ("\n" in e or e.lstrip().startswith(("#", ":")) or _GATE_RE.match(e.strip())
+              or _continues(e)[1] or _opens_block(e)):
+            out += ["<<<"] + e.split("\n") + [">>>"]
+        else:
+            out.append(e)
+    return out
+
+
+_CTX_ROLE_RE = re.compile(r'^=== (user|assistant|system) ===\n', re.MULTILINE)
+_CTX_TO_CMD = (
+    (re.compile(r'^\[file: (.+?)(?: \(\d+ lines?\))?(?: — [^\]]*)?\]$'), "/read {}"),
+    (re.compile(r'^\[ls: (.*)\]$'), "/ls {}"),
+    (re.compile(r'^\[grep (.*)\]$'), "/grep {}"),
+    (re.compile(r'^\[search_code: (.*)\]$'), "/search_code {}"),
+    (re.compile(r'^\[diff: (.+) vs (.+)\]$'), "/diff {} {}"),
+)
+
+
+def recipe_from_ctx(text: str) -> list:
+    """A saved context (/ctx save, /proj save) -> the script that builds it again, as far as
+    the context tells: the questions as they were, a command from the header it left
+    ([file: x] -> /read x, [ls: …], [grep …], [search_code: …], [diff: …]). Lost on the way,
+    and marked with # lines: the /agent line (only its result is in the context; the agent's
+    own commands are its own and are not replayed), /tree's arguments, any other header."""
+    parts = _CTX_ROLE_RE.split(text)
+    out = ["# rebuilt from a saved context — the questions as they were, the commands from what",
+           "# they left in it; the # lines below mark what the context does not tell"]
+    for role, body in zip(parts[1::2], parts[2::2]):
+        body = body.strip()
+        if role != "user" or not body:
+            continue
+        first = body.splitlines()[0].strip()
+        if first.startswith(("[tool result:", "[tool skipped:")):
+            continue                                   # an agent's own command
+        for rx, cmd in _CTX_TO_CMD:
+            m = rx.match(first)
+            if m:
+                out.append(cmd.format(*m.groups()))
+                break
+        else:
+            m = re.match(r'^\[([\w-]+) result\]$', first)
+            if m:
+                out.append(f"# here the agent '{m.group(1)}' ran — its /agent line is not in the context")
+            elif first.startswith("[") and first.endswith("]"):
+                out.append(f"# here the context had {first} — no command for it")
+            elif "├──" in body or "└──" in body:
+                out += ["# here a /tree was added (its arguments are not in the context)", "/tree"]
+            else:
+                out += recipe_lines([body])
+    return out
 
 
 def _opens_block(line: str) -> bool:
@@ -3283,11 +4056,61 @@ def _parse_file_arg(raw: str):
         if not steps:
             print(f"[agent] warning: no steps found in {token}")
         return steps, ctx
-    # no === markers — warn and return whole file as one step
-    print(f"[agent] warning: {token} has no === step separators.")
-    print(f"        Plan files should be reviewed, corrected, and separated with ===")
+    # no === markers — a plan the planning agent wrote: one step per "## N." heading;
+    # a weaker model that wrote a plain "1." list instead still gets its steps
+    steps, ctx = _split_numbered_headings(content)
+    if not steps:
+        steps, ctx = _split_numbered_headings(content, _STEP_LINE)
+    if steps:
+        return steps, ctx
+    print(f"[agent] warning: {token} has no === separators and no numbered steps ('## 1.' or '1.').")
+    print(f"        Mark the steps with '## 1.', '## 2.' … or put === between them")
     print(f"        before running. Proceeding with the whole file as a single step.")
     return [content.strip()], ""
+
+
+# "## 1. step", and "## Step 1" / "## Step 1: step" — how qwen3 and granite head their steps
+_STEP_HEADING = re.compile(r'^#{2,3}\s*(?:\d+[.)]\s+\S|step\s+\d+\b)', re.IGNORECASE)
+_STEP_LINE = re.compile(r'^(?:\*\*)?\d+[.)]\s+\S')        # "1. step" at the line start
+_OTHER_HEADING = re.compile(r'^#{1,6}\s')
+
+
+def _split_numbered_headings(content: str, step_re=_STEP_HEADING):
+    """Plan text → (steps, context) by '## N.' headings (the planning agent's format),
+    or by plain '1.' lines at the line start with step_re=_STEP_LINE.
+
+    A step is its heading and every line up to the next heading. The rest — text before
+    the first step (goal, why, files, how to check) and any other heading after it
+    (### Summary, ## Verification) — is context, given to the agent once as [plan context].
+    No '## N.' heading at all → ([], "")."""
+    steps, ctx, buf, in_step, fence = [], [], [], False, False
+
+    def _flush():
+        text = "\n".join(buf).strip()
+        if text:
+            (steps if in_step else ctx).append(text)
+        buf.clear()
+
+    for line in content.splitlines():
+        if line.strip().startswith("```"):
+            fence = not fence
+        elif not fence and (_OTHER_HEADING.match(line) or step_re.match(line)):
+            _flush()
+            in_step = bool(step_re.match(line))
+        buf.append(line)
+    _flush()
+    # a step written twice (qwen3:1.7b wrote its 4 steps under "Steps" and again under
+    # "Implementation Plan") runs once: the same name after the number = the same step
+    seen, unique = set(), []
+    for s in steps:
+        key = " ".join(re.sub(r'^[#*\s]*(?:step\s+)?\d+[.):]?\s*', '', s.splitlines()[0],
+                              flags=re.IGNORECASE).lower().split())
+        if not key:                                    # "## Step 2" with no name: its text is the step
+            key = " ".join(s.splitlines()[1:]).lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(s)
+    return (unique, "\n\n".join(ctx)) if unique else ([], "")
 
 
 # ── MCP client ─────────────────────────────────────────────────────────────────
@@ -3480,12 +4303,13 @@ def _map_patch_remove(map_path: str, rel_prefix: str) -> int:
 # ── command fixer ──────────────────────────────────────────────────────────────
 
 _KNOWN_CMDS = [
-    "/read", "/readln", "/sec", "/view", "/insert", "/insert_code", "/edit", "/edit_code",
+    "/read", "/readln", "/smartread", "/sec", "/view", "/insert", "/insert_code", "/edit", "/edit_code",
+    "/replace_def", "/add_def", "/watch",
     "/save", "/save_code", "/write", "/run", "/script", "/mcp",
     "/parallel", "/patch", "/patch_code", "/fix", "/fim", "/fimctx", "/bkup", "/diff", "/agent", "/tree",
     "/ls", "/mkdir",
-    "/find", "/grep", "/map", "/ctx", "/think", "/format", "/param", "/model",
-    "/host", "/help", "/init", "/clear", "/stats", "/exit",
+    "/find", "/grep", "/tail", "/map", "/ctx", "/think", "/format", "/param", "/model",
+    "/host", "/help", "/?", "/search_code", "/init", "/clear", "/stats", "/exit",
     "/prompt", "/proc", "/team", "/var", "/config", "/alias",
     "/doc", "/tempctx", "/proj", "/note", "/command", "/text", "/role", "/ask", "/translate",
     "/web", "/flow", "/visual", "/profile", "/switch", "/rag", "/jev", "/loop", "/ade",
@@ -3505,9 +4329,12 @@ _KNOWN_CMDS = [
 _CMD_SPEC = {
     "/read":     dict(file_idx=1, kw_idx=None, keywords=[]),
     "/readln":   dict(file_idx=1, kw_idx=None, keywords=[]),
+    "/smartread": dict(file_idx=1, kw_idx=None, keywords=[]),
     "/view":     dict(file_idx=1, kw_idx=None, keywords=[]),
     "/insert":   dict(file_idx=1, kw_idx=3,    keywords=["code"]),
     "/insert_code": dict(file_idx=1, kw_idx=None, keywords=[]),
+    "/replace_def": dict(file_idx=1, kw_idx=None, keywords=[]),
+    "/add_def":  dict(file_idx=1, kw_idx=None, keywords=[]),
     "/edit":     dict(file_idx=1, kw_idx=None, keywords=[]),
     "/edit_code": dict(file_idx=1, kw_idx=None, keywords=[]),
     "/save":     dict(file_idx=1, kw_idx=None, keywords=["code", "overwrite",
@@ -3567,23 +4394,61 @@ def _fuzzy_fix(token: str, candidates: list, cutoff: float = 0.65) -> str | None
     return matches[0] if matches else None
 
 
+_FIX_SKIP_DIRS = {"node_modules", "__pycache__", "venv", "target", "build", "dist"}
+_FIX_SUFFIX_DEPTH = 4
+
+
+def _find_below(start: str, parts: list) -> str | None:
+    """parts (a/b) found deeper under start (src/a/b): the shallowest such path, relative to start."""
+    hits = []
+    base_depth = os.path.normpath(start).count(os.sep)
+    for root, dirs, files in os.walk(start):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in _FIX_SKIP_DIRS]
+        if os.path.normpath(root).count(os.sep) - base_depth >= _FIX_SUFFIX_DEPTH:
+            dirs[:] = []
+        if (parts[0] in dirs or parts[0] in files) and os.path.exists(os.path.join(root, *parts)):
+            hits.append(os.path.relpath(os.path.join(root, *parts), start).replace("\\", "/"))
+    hits.sort(key=lambda p: (p.count("/"), p))
+    return hits[0] if hits else None
+
+
 def _fix_path(path: str) -> str | None:
-    """Fuzzy-match a missing file path against files in cwd (one level deep)."""
-    if os.path.exists(path):
+    """A missing path fixed segment by segment; None when it exists or cannot be fixed.
+
+    The part that exists stays as it is. The first missing segment is fixed alone:
+    first the rest of the path is looked for deeper under the last existing folder
+    (sqlfluff/rules → src/sqlfluff/rules), else that one segment is fuzzy-matched
+    among the names in its folder, and so on for each segment after it. One segment
+    that matches nothing → no fix at all (a whole path is never swapped for a look-alike:
+    sqlfluff/rules once became sqlfluffrs)."""
+    if not path or os.path.exists(path):
         return None
-    candidates = []
-    try:
-        for entry in os.scandir("."):
-            candidates.append(entry.name)
-            if entry.is_dir() and not entry.name.startswith("."):
-                try:
-                    for sub in os.scandir(entry.path):
-                        candidates.append(os.path.join(entry.name, sub.name).replace("\\", "/"))
-                except OSError:
-                    pass
-    except OSError:
+    p = path.replace("\\", "/")
+    lead = "/" if p.startswith("/") else ""
+    parts = [s for s in p.split("/") if s not in ("", ".")]
+    if not parts or ".." in parts:
         return None
-    return _fuzzy_fix(path, candidates, cutoff=0.65)
+    start = lead or "."
+    i = 0
+    while i < len(parts) and os.path.exists(os.path.join(start, *parts[:i + 1])):
+        i += 1
+    kept = parts[:i]
+    here = os.path.join(start, *kept)
+    deeper = _find_below(here, parts[i:])
+    if deeper:
+        return lead + "/".join(kept + [deeper])
+    fixed = list(kept)
+    for seg in parts[i:]:
+        try:
+            names = [e.name for e in os.scandir(here)]
+        except OSError:
+            return None
+        new = seg if seg in names else _fuzzy_fix(seg, names, cutoff=0.65)
+        if not new:
+            return None
+        fixed.append(new)
+        here = os.path.join(here, new)
+    return lead + "/".join(fixed)
 
 
 def fix_command(cmd: str, auto: bool = False, extra_cmds: list | None = None,
@@ -4472,6 +5337,8 @@ class CoderCLI:
         self._script_auto = False   # True while /script apply -y runs: no keyboard questions
         self._agent_msgs: list = [] # reference to active agent_msgs list (set in _run_agent_loop)
         self._agent_ctx:  int  = 0  # agent context limit (0 = use num_ctx); set via /tempctx N
+        self._watched: list = []    # /watch: files read from disk into every request, never stored
+        self._agent_watch = None    # agent --watch: the files the agent read or changed (None = off)
         self._current_task: str = ""  # current agent task string — exposed as BCODER_TASK to procs
         self._proc_before:      list = []  # procs that run BEFORE each LLM call
         self._proc_gates:       list = []  # procs that run after reply, PASS/FAIL gate (pre-action)
@@ -4526,18 +5393,79 @@ class CoderCLI:
         if ctx_add:
             self._last_output = ctx_add
 
-    def _agent_result_choice(self) -> str:
-        """What to carry from a finished agent into the main context: s / a / n.
+    def _agent_result_choice(self, can_continue: bool = False) -> str:
+        """What to carry from a finished agent into the main context: s / a / n,
+        or c (continue) when can_continue — the caller then asks for feedback
+        and goes on with the same loop.
         A script run with -y never stops for the keyboard (a headless run started
         from a console would hang here). It takes the summary: the agent's final
         reply joins the context, so the script's next steps can work with it."""
         if getattr(self, "_script_auto", False):
             print("  Add to main context? [s]ummary / [a]ll / [n]one: s  (script -y)")
             return "s"
-        return _input("  Add to main context? [s]ummary / [a]ll / [n]one: ").strip().lower()
+        cont = " / [c]ontinue / [p]lan" if can_continue else ""
+        return _input(f"  Add to main context? [s]ummary / [a]ll / [n]one{cont}: ").strip().lower()
+
+    def _save_recipe(self, ctx_path: str):
+        """Beside a saved context: <name>.script.txt — this session's commands and questions,
+        the recipe that built it. /script run it to build the context again (another model,
+        changed code); a context and its recipe are kept together (/proj save too)."""
+        if not self.cmd_history:
+            return
+        path = os.path.splitext(ctx_path)[0] + ".script.txt"
+        head = [f"# recipe of {os.path.basename(ctx_path)} — {self.model}, "
+                f"{time.strftime('%Y-%m-%d %H:%M')}, {len(self.cmd_history)} step(s)",
+                "# /script run this file to build the context again"]
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(head + recipe_lines(self.cmd_history)) + "\n")
+            print(f"[recipe saved to {path}]")
+        except OSError as e:
+            _err(e)
+
+    def _plan_editor(self, label: str, done_log: list, todo: list):
+        """[p]lan: the steps still to do in the /text editor, one per line; the done ones
+        shown as # lines (kept as they are). -> the new steps, or None to keep the plan
+        (Ctrl+C, or nothing left). A plan whose steps span several lines (file chunks,
+        === blocks) is not edited here."""
+        if not sys.stdin.isatty():                 # piped in, no person at a keyboard
+            return None
+        if any("\n" in s for s in todo):
+            print(f"{_DIM}[{label}] this plan's steps span several lines — not editable here{_R}")
+            return None
+        lines = [f"# {n}. {s} → {c}" for n, s, c in done_log]
+        lines += [f"{i}. {s}" for i, s in enumerate(todo, len(done_log) + 1)]
+        print(f"{_CYAN}[{label}] plan — one step per line, # lines are done steps; "
+              f"Ctrl+D to go on, Ctrl+C to keep it as it is{_R}")
+        try:
+            text, _ = _multiline_input(default="\n".join(lines))
+        except Exception as e:                     # a console the editor cannot open
+            print(f"{_DIM}[{label}] plan editor unavailable ({type(e).__name__}) — plan kept{_R}")
+            return None
+        steps = [re.sub(r'^\d+[.)]\s*', '', ln.strip()) for ln in text.splitlines()
+                 if ln.strip() and not ln.strip().startswith("#")]
+        steps = [s for s in steps if s]
+        return steps or None
+
+    def _agent_feedback(self, label: str, agent_msgs: list) -> str:
+        """[c]ontinue: ask for feedback and put it into the agent's own context; returns it."""
+        try:
+            note = _input("  Feedback: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            note = ""
+        agent_msgs.append({"role": "user", "content":
+            "[user feedback — the task is not finished yet]\n"
+            + (note or "Continue the task.")
+            + "\nWrite a line like ACTION: /tree to act, or answer without ACTION when done."})
+        print(f"{_DIM}[{label}] continuing{_R}")
+        return note
 
     def _confirm(self, prompt: str, ctx_add: str = "") -> bool:
         self._note_offered(ctx_add)
+        if self._in_agent and _APPROVAL.auto() and _APPROVAL._kind(prompt) is not None:
+            return True              # AUTO inside an agent: as the old -y did, without a line
+        # (elsewhere _input answers it in AUTO and prints the question with "(auto)")
         if ctx_add:
             new_toks  = len(ctx_add) // 4
             cur_toks  = sum(len(m["content"]) for m in self.messages) // 4
@@ -4577,6 +5505,49 @@ class CoderCLI:
                 result.append(m)
         return result
 
+    # /param keys 1bcoder reads itself; never sent to a provider (Groq via LiteLLM
+    # answered 400 "property 'autoexit' is unsupported" — an agent file's autoexit)
+    _LOCAL_PARAMS = {"autoexit", "ask_limit", "ask_show", "retry_cap", "run_timeout",
+                     "token_timeout", "loopcheck"}
+
+    def _request_params(self) -> dict:
+        return {k: v for k, v in self.params.items() if k not in self._LOCAL_PARAMS}
+
+    def _refused_tool_call_retry(self, body: dict) -> list:
+        """The request again, not streamed: a refused native tool call comes back in the
+        400's failed_generation (→ ACTION lines), or this time an ordinary answer
+        (its text and tool calls). [] when neither."""
+        for attempt in range(4):
+            try:
+                resp = requests.post(f"{self.base_url}/v1/chat/completions",
+                                     json=dict(body, stream=False), timeout=self.timeout)
+            except requests.exceptions.RequestException as e:
+                print(f"\n{_DIM}[retry without streaming: {e}]{_R}")
+                return []
+            if attempt < 3 and resp.status_code == 400 and "Parsing failed" in resp.text:
+                # Groq could not parse what gpt-oss generated (its own format): a fresh try
+                print(f"\n{_DIM}[the provider could not parse the model's output — asking again]{_R}")
+                continue
+            wait = _rate_limit_wait(resp) if resp.status_code == 429 and attempt < 3 else None
+            if wait is None:
+                break
+            print(f"\n{_DIM}[rate limit — waiting {wait:.0f}s]{_R}")
+            time.sleep(wait)
+        if resp.status_code != 200:
+            got = _failed_tool_call_actions(resp.text)
+            if not got:
+                print(f"\n{_DIM}[retry without streaming: {resp.status_code} {resp.text[:300]}]{_R}")
+            return got
+        try:
+            msg = (resp.json().get("choices") or [{}])[0].get("message") or {}
+        except ValueError:
+            return []
+        out = [msg["content"]] if (msg.get("content") or "").strip() else []
+        out += _tool_calls_to_actions(msg.get("tool_calls"))
+        if not out:
+            print(f"\n{_DIM}[retry without streaming: an answer with no text and no tool call]{_R}")
+        return out
+
     def _stream_chat(self, messages, hint: str = "") -> str:
         """POST to active provider, stream chunks to stdout. Returns full reply."""
         if self._role and not (messages and messages[0].get("role") == "system"):
@@ -4584,6 +5555,10 @@ class CoderCLI:
         chunks = []
         tool_calls = []                   # native tool calls (Ollama: whole; OpenAI: by index, in fragments)
         oa_calls: dict = {}
+        stream_error = ""                 # an error event inside a 200 stream
+        # why the last request failed ("" = it did not): a failed request returns "" like an empty
+        # reply, so a flow (glossary) tells the two apart by this
+        self.last_error = ""
         self._last_tps = None
         self._last_pp_tps = None
         _t_start = time.time()
@@ -4593,6 +5568,27 @@ class CoderCLI:
         _stat_cached = 0     # prompt tokens from KV cache
         _stat_pp_tps: float | None = None
         _stat_tg_tps: float | None = None
+        # /param token_timeout N: once the reply has begun, at most N s for the next token;
+        # /param loopcheck N: stop when the last N+ characters repeat one piece >= 3 times
+        _guard = {"stopped": ""}
+        _gap = float(self.params.get("token_timeout") or 0)
+        _lc = int(self.params.get("loopcheck") or 0)
+        _lc_seen = [0, 0, 0]                 # chunks counted, characters so far, characters at the last check
+
+        def _looping() -> bool:
+            if not _lc:
+                return False
+            for c in chunks[_lc_seen[0]:]:
+                _lc_seen[1] += len(c)
+            _lc_seen[0] = len(chunks)
+            if _lc_seen[1] - _lc_seen[2] < 512:      # look again every 512 new characters
+                return False
+            _lc_seen[2] = _lc_seen[1]
+            if _loop_cut("".join(chunks), _lc) is not None:
+                _guard["stopped"] = "loop"
+                return True
+            return False
+
         def _print(c):
             nonlocal _t_first
             if c and _t_first is None:
@@ -4601,75 +5597,103 @@ class CoderCLI:
         try:
             if self.provider == "openai":
                 body = {"model": self.model, "messages": self._to_openai_messages(messages), "stream": True}
-                body.update(self.params)
+                body.update(self._request_params())
                 if self.log_requests:
                     print(f"  [log] POST {self.base_url}/v1/chat/completions")
                     print(f"  [log] model={self.model} messages={len(messages)} params={self.params}")
-                with requests.post(
-                    f"{self.base_url}/v1/chat/completions",
-                    json=body, stream=True, timeout=self.timeout,
-                ) as resp:
-                    resp.raise_for_status()
-                    in_think = False
-                    _had_thinking = False
-                    _sep_done = False
-                    for line in resp.iter_lines():
-                        if not line:
-                            continue
-                        text = line.decode() if isinstance(line, bytes) else line
-                        if text.startswith("data: "):
-                            text = text[6:]
-                        if text == "[DONE]":
-                            break
-                        try:
-                            data = json.loads(text)
-                        except json.JSONDecodeError:
-                            continue
-                        delta = (data.get("choices") or [{}])[0].get("delta", {})
-                        for tc in delta.get("tool_calls") or []:
-                            slot = oa_calls.setdefault(tc.get("index", len(oa_calls)), {"name": "", "arguments": ""})
-                            fn = tc.get("function") or {}
-                            slot["name"] += fn.get("name") or ""
-                            slot["arguments"] += fn.get("arguments") or ""
-                        # reasoning_content field (DeepSeek, LM Studio reasoning models)
-                        reasoning = delta.get("reasoning_content") or ""
-                        if reasoning and self.think_show:
-                            _print(f"\033[90m{reasoning}\033[0m")
-                            _had_thinking = True
-                        chunk = delta.get("content") or ""
-                        if chunk:
-                            # apply <think>...</think> state machine (same as Ollama path)
-                            while chunk:
-                                if in_think:
-                                    end = chunk.find('</think>')
-                                    if end == -1:
-                                        if self.think_show:
-                                            _print(f"\033[90m{chunk}\033[0m")
-                                        chunk = ""
+                if getattr(self, "_no_stream", False):
+                    # this provider refused a native tool call before: streamed, each turn
+                    # was two requests (the stream it broke off, then this one)
+                    stream_error = "model called a tool (asked without streaming from now on)"
+                else:
+                    with requests.post(
+                        f"{self.base_url}/v1/chat/completions",
+                        json=body, stream=True, timeout=self.timeout,
+                    ) as resp:
+                        resp.raise_for_status()
+                        in_think = False
+                        _had_thinking = False
+                        _sep_done = False
+                        for line in _guarded_lines(resp, _gap, _guard):
+                            if _looping():
+                                break
+                            if not line:
+                                continue
+                            text = line.decode() if isinstance(line, bytes) else line
+                            if text.startswith("data: "):
+                                text = text[6:]
+                            if text == "[DONE]":
+                                break
+                            try:
+                                data = json.loads(text)
+                            except json.JSONDecodeError:
+                                continue
+                            if isinstance(data, dict) and data.get("error"):
+                                # an error inside a 200 stream (LiteLLM): it was dropped unseen
+                                err = data["error"]
+                                stream_error = str(err.get("message") if isinstance(err, dict) else err)
+                                break
+                            delta = (data.get("choices") or [{}])[0].get("delta", {})
+                            for tc in delta.get("tool_calls") or []:
+                                slot = oa_calls.setdefault(tc.get("index", len(oa_calls)), {"name": "", "arguments": ""})
+                                fn = tc.get("function") or {}
+                                slot["name"] += fn.get("name") or ""
+                                slot["arguments"] += fn.get("arguments") or ""
+                            # reasoning_content field (DeepSeek, LM Studio reasoning models)
+                            reasoning = delta.get("reasoning_content") or ""
+                            if reasoning and self.think_show:
+                                _print(f"\033[90m{reasoning}\033[0m")
+                                _had_thinking = True
+                            chunk = delta.get("content") or ""
+                            if chunk:
+                                # apply <think>...</think> state machine (same as Ollama path)
+                                while chunk:
+                                    if in_think:
+                                        end = chunk.find('</think>')
+                                        if end == -1:
+                                            if self.think_show:
+                                                _print(f"\033[90m{chunk}\033[0m")
+                                            chunk = ""
+                                        else:
+                                            if self.think_show and end > 0:
+                                                _print(f"\033[2m{chunk[:end]}\033[0m")
+                                            in_think = False
+                                            chunk = chunk[end + 8:]
                                     else:
-                                        if self.think_show and end > 0:
-                                            _print(f"\033[2m{chunk[:end]}\033[0m")
-                                        in_think = False
-                                        chunk = chunk[end + 8:]
-                                else:
-                                    start = chunk.find('<think>')
-                                    if start == -1:
-                                        if _had_thinking and not _sep_done:
-                                            _print("\n")
-                                            _sep_done = True
-                                        _print(chunk)
-                                        chunks.append(chunk)
-                                        chunk = ""
-                                    else:
-                                        if start > 0:
-                                            _print(chunk[:start])
-                                            chunks.append(chunk[:start])
-                                        in_think = True
-                                        _had_thinking = True
-                                        chunk = chunk[start + 7:]
+                                        start = chunk.find('<think>')
+                                        if start == -1:
+                                            if _had_thinking and not _sep_done:
+                                                _print("\n")
+                                                _sep_done = True
+                                            _print(chunk)
+                                            chunks.append(chunk)
+                                            chunk = ""
+                                        else:
+                                            if start > 0:
+                                                _print(chunk[:start])
+                                                chunks.append(chunk[:start])
+                                            in_think = True
+                                            _had_thinking = True
+                                            chunk = chunk[start + 7:]
+                if stream_error:
+                    # Groq refuses a native tool call the request did not declare (gpt-oss's
+                    # built-in container.exec); mid-stream the call itself is not in the
+                    # error, so the same request again without streaming, where it is
+                    recovered = []
+                    if "called a tool" in stream_error:
+                        self._no_stream = True
+                        recovered = self._refused_tool_call_retry(body)
+                    if recovered:
+                        text = ("\n" if chunks else "") + "\n".join(recovered)
+                        print(f"\n{_DIM}[native tool call refused by the provider → ACTION]{_R}")
+                        _print(text)
+                        chunks.append(text)
+                    else:
+                        self.last_error = stream_error
+                        print(f"\nerror: {stream_error[:500]}")
             else:
                 opts = {"num_ctx": self.num_ctx}
-                opts.update(self.params)
+                opts.update(self._request_params())
                 keep_alive = opts.pop("keep_alive", None)
                 think = opts.pop("think", None)
                 ollama_body = {"model": self.model, "messages": messages, "stream": True,
@@ -4692,7 +5716,9 @@ class CoderCLI:
                     in_think = False
                     _had_thinking = False
                     _sep_done = False
-                    for line in resp.iter_lines():
+                    for line in _guarded_lines(resp, _gap, _guard):
+                        if _looping():
+                            break
                         if not line:
                             continue
                         data = json.loads(line)
@@ -4750,26 +5776,55 @@ class CoderCLI:
                             _est_prompt = sum(len(m.get("content") or "") for m in messages) // 4
                             _stat_cached = max(0, _est_prompt - _stat_prompt)
                             break
+            if _guard["stopped"]:
+                # the reply ends here: a loop is cut after its first repeat (else an agent would run
+                # every ACTION of every repeat); the note stays in the reply - the model and the
+                # person both see why it ended
+                text = "".join(chunks)
+                if _guard["stopped"] == "loop":
+                    cut = _loop_cut(text, _lc)
+                    if cut is not None:
+                        text = text[:cut]
+                    note = "[stopped by loopcheck: the reply began repeating itself - cut after its first repeat]"
+                else:
+                    note = f"[stopped: no new token for {_gap:g} s]"
+                chunks[:] = [text, "\n" + note]
+                print(f"\n{_DIM}{note}{_R}")
             tool_calls += [{"function": c} for _, c in sorted(oa_calls.items())]
             actions = _tool_calls_to_actions(tool_calls)
             if actions:
                 text = ("\n" if chunks else "") + "\n".join(actions)
-                print(f"\n{_DIM}[native tool call → ACTION]{_R}")
+                # the call as it came (screen only, not the context): a model's broken call
+                # ("/parameter" with no arguments) shows what it really sent
+                raw = "; ".join(f"{(tc.get('function') or {}).get('name')!s}"
+                                f"({json.dumps((tc.get('function') or {}).get('arguments'), ensure_ascii=False)})"
+                                for tc in tool_calls if isinstance(tc, dict))
+                print(f"\n{_DIM}[native tool call → ACTION]  as sent: {raw[:300]}{_R}")
                 _print(text)
                 chunks.append(text)
         except KeyboardInterrupt:
             print("\n[interrupted]")
             return None  # sentinel: interrupted (vs "" which means empty reply)
         except requests.exceptions.RequestException as e:
-            print(f"\nerror: {e}")
+            body = ""
             if hasattr(e, "response") and e.response is not None:
                 body = e.response.text.strip()
+            # a native tool call the provider refused (not declared) is still the model's move
+            recovered = _failed_tool_call_actions(body) if body else []
+            if recovered:
+                text = ("\n" if chunks else "") + "\n".join(recovered)
+                print(f"\n{_DIM}[native tool call refused by the provider → ACTION]{_R}")
+                _print(text)
+                chunks.append(text)
+            else:
+                self.last_error = str(e)
+                print(f"\nerror: {e}")
                 if body:
                     print(f"  detail: {body[:500]}")
-                if self.log_requests:
+                if self.log_requests and getattr(e, "response", None) is not None:
                     print(f"  [log] status: {e.response.status_code}")
                     print(f"  [log] headers: {dict(e.response.headers)}")
-            return ""
+                return ""
         print()
         reply = "".join(chunks)
         if not self.think_in_ctx:
@@ -4826,6 +5881,7 @@ class CoderCLI:
             print(f"  dir   : {os.getcwd()}")
             print()
             print("  /help for all commands   /init to create .1bcoder/ folder")
+            print("  /? <words>  search all help (commands, flows, procs, agents, scripts, docs)")
             print("  Ctrl+C interrupts stream   /exit to quit")
             print("  <cmd> -> var  capture output into variable   $ = last output   ~ = last input")
             print("  @ = file picker   @/ = dir prefix picker   @p = profile picker   @r = rag project picker")
@@ -5018,9 +6074,14 @@ class CoderCLI:
                     return
                 user_input = resolved
             cmd_root = user_input.split()[0]
-            if cmd_root not in self._HISTORY_SKIP:
+            # /ctx load and /ctx compose build the context a recipe stands on: they stay in it
+            if cmd_root not in self._HISTORY_SKIP or user_input.split()[:2] in (["/ctx", "load"], ["/ctx", "compose"]):
                 self.cmd_history.append(user_input)
         else:
+            # a question is part of the recipe too: /script create ctx and /ctx save write it
+            # as it was typed ($ and ~ are the last output / input of the run that replays it)
+            if user_input.strip():
+                self.cmd_history.append(user_input)
             # expand $ and ~ in plain chat messages too
             if "$" in user_input and not literal:
                 user_input = user_input.replace("$", self._last_output)
@@ -5061,6 +6122,8 @@ class CoderCLI:
             self._cmd_about()
         elif user_input.startswith("/help"):
             self._cmd_help(user_input)
+        elif user_input == "/?" or user_input.startswith("/? "):
+            self._cmd_qhelp(user_input)
         elif user_input == "/init":
             self._cmd_init()
         elif user_input.startswith("/ctx"):
@@ -5110,12 +6173,20 @@ class CoderCLI:
             self._cmd_switch(user_input)
         elif user_input.startswith("/map"):
             self._cmd_map(user_input)
+        elif user_input.startswith("/smartread"):
+            self._cmd_smartread(user_input)
         elif user_input.startswith("/readln") or user_input.startswith("/read"):
             self._cmd_read(user_input)
         elif user_input.startswith("/sec"):
             self._cmd_sec(user_input)
         elif user_input.startswith("/view"):
             self._cmd_view(user_input)
+        elif user_input == "/watch" or user_input.startswith("/watch "):
+            self._cmd_watch(user_input)
+        elif user_input == "/yes" or user_input.startswith("/yes "):
+            self._cmd_yes(user_input)
+        elif user_input.startswith(("/replace_def", "/add_def")):
+            self._cmd_def(user_input)
         elif user_input.startswith("/insert_code"):
             _ha = self._extract_hook_args(user_input)
             if self._run_hook("before_insert", _ha):
@@ -5145,7 +6216,7 @@ class CoderCLI:
         elif user_input.startswith("/run"):
             parts = user_input.split(None, 1)
             if len(parts) < 2:
-                print("usage: /run <command>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /run <command>")
             else:
                 if self._run_hook("before_run", {"content": parts[1]}):
                     self._cmd_run(parts[1])
@@ -5217,6 +6288,10 @@ class CoderCLI:
             self._cmd_find(user_input)
         elif user_input.startswith("/grep"):
             self._cmd_grep(user_input)
+        elif user_input == "/tail" or user_input.startswith("/tail "):
+            self._cmd_tail(user_input)
+        elif user_input == "/search_code" or user_input.startswith("/search_code "):
+            self._cmd_search_code(user_input)
         elif user_input.startswith("/team"):
             self._cmd_team(user_input)
         elif user_input.startswith("/var"):
@@ -5258,7 +6333,7 @@ class CoderCLI:
                     print(f"  [{_tr_lang}→en] [translation failed — sending original]")
             self.messages.append({"role": "user", "content": msg_content})
             self._sep("AI")
-            reply = self._stream_chat(self._ctx_window_projection(self.messages))
+            reply = self._stream_chat(self._with_watched(self._ctx_window_projection(self.messages)))
             if reply:
                 self.last_reply = reply
                 self._last_output = reply
@@ -5352,7 +6427,7 @@ advanced_tools =
     def _cmd_format(self, user_input: str):
         fmt = user_input[7:].strip()
         if not fmt:
-            print("usage: /format <description>  |  /format clear")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /format <description>  |  /format clear")
             return
         if fmt == "clear":
             before = len(self.messages)
@@ -5394,7 +6469,7 @@ advanced_tools =
             _ok(f"[params cleared — timeout reset to {TIMEOUT}s]")
             return
         if len(tokens) < 3:
-            print("usage: /param <key> <value>  |  /param  |  /param clear")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /param <key> <value>  |  /param  |  /param clear")
             return
         key, raw_val = tokens[1], tokens[2]
         # auto-cast: bool → Python bool, number → float/int, else str
@@ -5436,7 +6511,19 @@ advanced_tools =
         parts = user_input.split()
         if len(parts) < 2:
             est = sum(len(m["content"]) for m in self.messages) // 4
-            print(f"[ctx limit: {self.num_ctx}  current: ~{est:,}]  usage: /ctx <n> | clear [N] | cut | compact | save <f> | load <f> | savepoint [set|rollback|compact|show] | window [off|first:M last:N mid:rs|bm25|dp|tr limit:K]")
+            print(f"[ctx limit: {self.num_ctx}  current: ~{est:,}]  usage: /ctx <n> | clear [N] | cut [N] | compact | save <f> | load <f> | savepoint [set|rollback|compact|show] | window [off|first:M last:N mid:rs|bm25|dp|tr limit:K]")
+            return
+        if parts[1] == "cut" and len(parts) > 2:
+            # /ctx cut N — the N oldest messages go, whatever the size
+            if not parts[2].isdigit() or int(parts[2]) < 1:
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /ctx cut [N]   (N = how many of the oldest messages to remove)")
+                return
+            n = min(int(parts[2]), len(self.messages))
+            del self.messages[:n]
+            if self._savepoint is not None:          # an index into messages: it moves with them
+                self._savepoint = max(0, self._savepoint - n)
+            est = sum(len(m["content"]) for m in self.messages) // 4
+            print(f"[ctx cut: removed {n} oldest message(s) — {len(self.messages)} left, ~{est:,} tokens]")
             return
         if parts[1] == "cut":
             est = sum(len(m["content"]) for m in self.messages) // 4
@@ -5451,7 +6538,7 @@ advanced_tools =
             return
         if parts[1] == "save":
             if len(parts) < 3:
-                print("usage: /ctx save <name>  (saves to .1bcoder/ctx/<name>.txt)")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /ctx save <name>  (saves to .1bcoder/ctx/<name>.txt)")
                 return
             if not self.messages:
                 print("[context is empty]")
@@ -5468,12 +6555,13 @@ advanced_tools =
                         f.write(f"=== {msg['role']} ===\n{msg['content']}\n\n")
                 self._ctx_autosave_path = save_path
                 print(f"[context saved to {save_path} ({len(self.messages)} messages)]")
+                self._save_recipe(save_path)
             except OSError as e:
                 _err(e)
             return
         if parts[1] == "load":
             if len(parts) < 3:
-                print("usage: /ctx load <file>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /ctx load <file>")
                 return
             load_path = parts[2]
             if not os.path.dirname(load_path) and not os.path.isfile(load_path):
@@ -5532,7 +6620,7 @@ advanced_tools =
                     est   = sum(len(m["content"]) for m in self.messages[self._savepoint:]) // 4
                     print(f"[ctx savepoint] at message {self._savepoint}, {since} message(s) since (~{est:,} tokens)")
             else:
-                print("usage: /ctx savepoint [set|rollback|compact|show]")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /ctx savepoint [set|rollback|compact|show]")
             return
         if parts[1] == "clear":
             if len(parts) > 2 and parts[2] == "view":
@@ -5724,7 +6812,7 @@ advanced_tools =
             self.num_ctx = int(parts[1])
             print(f"[ctx set to {self.num_ctx} tokens]")
         except ValueError:
-            print("usage: /ctx <number> | cut | compact [N] | save <f> | load <f> | compose | window ...")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /ctx <number> | cut | compact [N] | save <f> | load <f> | compose | window ...")
 
     def _cmd_ctx_window(self, args: list) -> None:
         """/ctx window [off | first:M last:N [mid:rs|bm25|dp|tr limit:K]]
@@ -5748,12 +6836,12 @@ advanced_tools =
         parsed: dict = {}
         for tok in args:
             if ":" not in tok:
-                print(f"usage: /ctx window off | first:M last:N [mid:rs|bm25|dp|tr limit:K]  (bad token: {tok})")
+                print(f"NOT DONE - WRONG COMMAND FORMAT\nusage: /ctx window off | first:M last:N [mid:rs|bm25|dp|tr limit:K]  (bad token: {tok})")
                 return
             key, _, val = tok.partition(":")
             parsed[key] = val
         if "last" not in parsed:
-            print("usage: /ctx window off | first:M last:N [mid:rs|bm25|dp|tr limit:K]  (last:N is required)")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /ctx window off | first:M last:N [mid:rs|bm25|dp|tr limit:K]  (last:N is required)")
             return
         try:
             first = int(parsed.get("first", 0))
@@ -5901,7 +6989,7 @@ advanced_tools =
         if sub == "add":
             arg = rest.split(None, 1)[1].strip() if len(rest.split(None, 1)) > 1 else ""
             if not arg:
-                print("usage: /ctx compose add <file|N,M|all>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /ctx compose add <file|N,M|all>")
                 return
             if arg == "all":
                 if not self._last_find_results:
@@ -5946,12 +7034,12 @@ advanced_tools =
             # treat whole rest as space-separated file list (direct mode)
             files = rest.split()
             if not files:
-                print("usage: /ctx compose <f1> <f2> ... | append | list | clear | run")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /ctx compose <f1> <f2> ... | append | list | clear | run")
                 return
             self._ctx_compose_merge(files, "")
 
         else:
-            print("usage: /ctx compose add <file|N,M|all> | list | clear | run [output.txt]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /ctx compose add <file|N,M|all> | list | clear | run [output.txt]")
             print("       /ctx compose <f1> <f2> ...   (direct mode)")
 
     def _ctx_compose_merge(self, file_list: list, output: str):
@@ -6028,7 +7116,7 @@ advanced_tools =
             limit = self._agent_ctx or self.num_ctx
             src   = f"set to {self._agent_ctx:,}" if self._agent_ctx else f"default ({self.num_ctx:,})"
             print(f"[tempctx] agent context limit: {src} tokens")
-            print("usage: /tempctx N | cut | clear | show")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /tempctx N | cut | clear | show")
             return
 
         limit = self._agent_ctx or self.num_ctx
@@ -6050,7 +7138,7 @@ advanced_tools =
             src = f"set" if self._agent_ctx else "= num_ctx"
             print(f"[tempctx] {len(self._agent_msgs)} messages  ~{est:,}/{limit:,} tokens ({pct}%)  limit {src}")
         else:
-            print("usage: /tempctx N | cut | clear | show")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /tempctx N | cut | clear | show")
             print("  N     — set agent context limit to N tokens (persists across agents)")
             print("  cut   — remove oldest messages until context fits within limit")
             print("  clear — reset to system prompt + task only")
@@ -6164,7 +7252,7 @@ advanced_tools =
         if sub == "show":
             pname = tokens[2] if len(tokens) > 2 else ""
             if not pname:
-                print("usage: /profile show <name>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /profile show <name>")
                 return
             found = False
             for pf, source in ((PROFILES_FILE, "local"), (GLOBAL_PROFILES_FILE, "global")):
@@ -6188,7 +7276,7 @@ advanced_tools =
         if sub == "add":
             pname = tokens[2] if len(tokens) > 2 else ""
             if not pname:
-                print("usage: /profile add <name>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /profile add <name>")
                 return
             existing     = _load_profile(pname) or []
             safe_model   = self.model.replace(":", "-").replace("/", "-")
@@ -6203,7 +7291,7 @@ advanced_tools =
         if sub == "save":
             pname = tokens[2] if len(tokens) > 2 else ""
             if not pname:
-                print("usage: /profile save <name>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /profile save <name>")
                 return
             safe_model   = self.model.replace(":", "-").replace("/", "-")
             default_file = f"ans/{safe_model}.txt"
@@ -6214,7 +7302,7 @@ advanced_tools =
             return
 
         # unknown subcommand — print usage
-        print("usage: /profile list | show <name> | add <name> | save <name>")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /profile list | show <name> | add <name> | save <name>")
         print("       Profiles stored in .1bcoder/profiles.txt")
 
     # ── /switch ────────────────────────────────────────────────────────────────
@@ -6272,7 +7360,7 @@ advanced_tools =
             return
 
         if not sub:
-            print("usage: /switch <profile-name> | /switch profile | /switch restore")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /switch <profile-name> | /switch profile | /switch restore")
             return
 
         workers = _load_profile(sub)
@@ -6395,6 +7483,75 @@ advanced_tools =
                 self.messages.append({"role": "user", "content": ctx_text})
                 _ok(f"[tree] injected into context ({len(plain_lines)} lines)")
 
+    # ── /search_code ───────────────────────────────────────────────────────────
+    # magura triangulate on this folder: meaning + task history + code identifiers + glossary + boyan
+    # (simargl triangulate forwards to it too: the fallback when only simargl is installed).
+    # A command, not an alias: models write it with quotes ("/search_code "a b"") and
+    # flags copied from other commands (-c); a text alias put them into a shell line and
+    # broke it. Here the words go to simargl as one argument, without a shell.
+
+    _SEARCH_CODE_TIMEOUT = 300
+
+    @staticmethod
+    def _search_code_query(text: str) -> str:
+        """The words of the task: -x / --x tokens (with an =value, quoted or not) and quotes dropped."""
+        text = re.sub(r'''(?:^|(?<=\s))--?[\w-]+(?:=(?:"[^"]*"|'[^']*'|\S*))?''', " ", text)
+        text = re.sub(r'["“”«»`]', " ", text)
+        words = (w.strip("'") for w in text.split() if not w.startswith("-"))   # 'x' but don't
+        return " ".join(w for w in words if w)
+
+    def _cmd_search_code(self, user_input: str):
+        query = self._search_code_query(user_input[len("/search_code"):])
+        if not query:
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /search_code <words of the task>")
+            return
+        import shutil
+        exe = shutil.which("magura") or shutil.which("simargl")   # the fusion lives in magura
+        has_index = any(os.path.exists(os.path.join(WORKDIR, p))
+                        for p in (".simargl", ".gamayun", ".svitovyd", ".boyan"))   # .<tool>/<name>/
+        out = None
+        if exe and has_index:
+            try:
+                p = subprocess.run([exe, "triangulate", query], capture_output=True, encoding="utf-8",
+                                   errors="replace", timeout=self._SEARCH_CODE_TIMEOUT, cwd=WORKDIR)
+                if p.returncode == 0:
+                    out = ((p.stdout or "") + (p.stderr or "")).strip() or "(no output)"
+            except subprocess.TimeoutExpired:
+                pass
+        if out is None:                            # no magura / simargl, no index here, or it failed: the own map
+            out = self._search_code_map(query)
+        print(out)
+        self._last_output = out
+        if not self._in_agent and self._confirm("Add to context? [Y/n]:", ctx_add=out):
+            self.messages.append({"role": "user", "content": f"[search_code: {query}]\n{out}"})
+
+    def _search_code_map(self, query: str, top: int = 10) -> str:
+        """/search_code without simargl indexes: svitovyd's word → identifier → file search
+        (map_query.files_for_text) on 1bcoder's own .1bcoder/map.txt, built on first use."""
+        map_path = os.path.join(BCODER_DIR, "map.txt")
+        if not os.path.exists(map_path):
+            print(f"{_DIM}[search_code] no index here — building the code map once (/map index){_R}")
+            import contextlib
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self._map_index(WORKDIR, 2)                     # its progress bars are not the agent's business
+            if not os.path.exists(map_path):
+                return "No index here and the code map could not be built — search with /grep instead"
+        r = map_query.files_for_text(map_path, query, top=50)
+        files = [x for x in r["files"] if os.path.isfile(os.path.join(WORKDIR, x["file"]))]
+        gone = len(r["files"]) - len(files)
+        if not files:
+            return ("Nothing in the code map matches these words (code identifiers only, no task history) "
+                    "— search with /grep for one identifier instead")
+        lines = ["Files for the task — code map (identifiers of the code; no task history, no meaning search):"]
+        for i, x in enumerate(files[:top], 1):
+            lines.append(f"{i:>3}. {x['file']}")
+            lines.append(f"       defines: {', '.join(x['names'])}"[:117])
+        if gone:
+            lines.append(f"({gone} file(s) in the map are no longer on disk — /map index refreshes it)")
+        if r["words"]:
+            lines.append(f"Words of the task the code knows: {', '.join(w['word'] for w in r['words'][:12])}")
+        return "\n".join(lines)
+
     # ── /ls ────────────────────────────────────────────────────────────────────
 
     def _cmd_ls(self, user_input: str):
@@ -6438,7 +7595,7 @@ advanced_tools =
     def _cmd_mkdir(self, user_input: str):
         tokens = user_input.split()[1:]  # drop "/mkdir"
         if not tokens:
-            print("usage: /mkdir <path> [path2 ...]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /mkdir <path> [path2 ...]")
             return
 
         created, failed = [], []
@@ -6478,7 +7635,7 @@ advanced_tools =
         """grep -rn semantics over the project, pure Python (Windows has no grep)."""
         arg_str = user_input[len("/grep"):].strip()
         if not arg_str:
-            print("usage: /grep [-i] [-l] [-c] [-v] [-w] [-x] [-F|-E] [--include=GLOB] <pattern> [path ...]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /grep [-i] [-l] [-c] [-v] [-w] [-x] [-F|-E] [--include=GLOB] <pattern> [path ...]")
             return
         o = _grep_parse(arg_str)
         if not o["patterns"]:
@@ -6488,10 +7645,28 @@ advanced_tools =
         MAX_LINES, MAX_COL = 60, 240
         import fnmatch
 
-        targets, missing = [], []
+        targets, missing, fixed = [], [], []
         for p in o["paths"] or ["."]:
             full = p if os.path.isabs(p) else os.path.join(WORKDIR, p)
-            (targets if os.path.exists(full) else missing).append(full)
+            if os.path.exists(full):
+                targets.append(full)
+                continue
+            # small models garble paths: the path fixer (/read's) tries the nearest real one
+            alt = None
+            if not os.path.isabs(p):
+                here = os.getcwd()
+                try:
+                    os.chdir(WORKDIR)
+                    alt = _fix_path(p)
+                except OSError:
+                    alt = None
+                finally:
+                    os.chdir(here)
+            if alt:
+                targets.append(os.path.join(WORKDIR, alt))
+                fixed.append((p, alt))
+            else:
+                missing.append(full)
 
         def files():
             for t in targets:
@@ -6546,6 +7721,7 @@ advanced_tools =
                     out.append(f"{rel(full)}:{n}")
 
         lines = [f"grep: {rel(m)}: No such file or directory" for m in missing]
+        lines += [f"grep: {p}: not found - searched {a} instead" for p, a in fixed]
         lines += out
         shown = len(out)
         listed = len(hit_files) if (o["l"] or o["c"]) else total
@@ -6566,11 +7742,45 @@ advanced_tools =
             self.messages.append({"role": "user", "content": f"[grep {arg_str}]\n{text}"})
             _ok("[grep] injected into context")
 
+    def _cmd_tail(self, user_input: str):
+        """The last lines of a file (a log): numbered, a progress bar's \\r rewrites as their last state,
+        repeats squeezed (logtools - the same reading /flow keep uses)."""
+        import logtools
+        parts = user_input.split()[1:]
+        n, rest = 40, []
+        i = 0
+        while i < len(parts):                       # /tail f 60, /tail -n 60 f, /tail -60 f
+            p = parts[i]
+            if p == "-n" and i + 1 < len(parts) and parts[i + 1].isdigit():
+                n, i = int(parts[i + 1]), i + 2
+                continue
+            if re.fullmatch(r"-?\d+", p) and (rest or i == len(parts) - 1 or p.startswith("-")):
+                n = abs(int(p))
+            else:
+                rest.append(p)
+            i += 1
+        if not rest:
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /tail <file> [N]")
+            return
+        path = " ".join(rest).strip("\"'")
+        full = path if os.path.isabs(path) else os.path.join(WORKDIR, path)
+        if not os.path.isfile(full):
+            print(f"tail: {path}: No such file")
+            return
+        rows = logtools.lines(full)
+        n = max(1, min(n, 400))
+        text = f"[tail {path}: the last {min(n, len(rows))} of {len(rows)} lines]\n" + logtools.tail_of(rows, n)
+        print(text)
+        self._last_output = text
+        if self._confirm("Add to context? [Y/n]", ctx_add=text) and not self._in_agent:
+            self.messages.append({"role": "user", "content": text})
+            _ok("[tail] injected into context")
+
     def _cmd_find(self, user_input: str):
         tokens = user_input.split()
         FLAGS = {"-f", "-c", "-i", "-r", "--ext", "ctx"}
         if len(tokens) < 2 or tokens[1] in FLAGS:
-            print("usage: /find <pattern> [-f] [-c] [-i] [-r] [--ext <ext>] [ctx]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /find <pattern> [-f] [-c] [-i] [-r] [--ext <ext>] [ctx]")
             print("  -f   filenames only   -c   content only   -i  case-insensitive")
             print("  -r   ranked mode: BM25 relevance ranking (multiple terms, comma or space separated)")
             print("  --ext py  restrict to .py files")
@@ -6785,12 +7995,121 @@ advanced_tools =
 
     # ── /read ──────────────────────────────────────────────────────────────────
 
+    # ── /yes ───────────────────────────────────────────────────────────────────
+
+    def _cmd_yes(self, user_input: str):
+        """/yes [on|off|default] — the session's approval mode (_APPROVAL)."""
+        arg = user_input[4:].strip().lower()
+        if not arg:
+            _APPROVAL.banner()
+            return
+        value = {"on": True, "auto": True, "y": True, "off": False, "manual": False, "n": False,
+                 "default": None, "reset": None}.get(arg, "?")
+        if value == "?":
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /yes [on | off | default]")
+            return
+        _APPROVAL.set(value)
+
+    # ── /watch ─────────────────────────────────────────────────────────────────
+    # A watched file is never stored in the context: each request gets its current
+    # content, read from disk then, in front of the last message (as aider does with
+    # the files of its chat). /read put one copy per read into the context, and a
+    # small model rewrote an old one (calc.py lost divide on the third step).
+
+    # changing commands whose first argument is the file they write
+    _WATCH_WRITE_VERBS = {"/save_code", "/replace_def", "/add_def", "/fim", "/fimctx", "/insert_code",
+                          "/insert", "/patch_code", "/patch", "/edit", "/edit_code", "/write", "/fix"}
+
+    def _cmd_watch(self, user_input: str):
+        args = user_input.split()[1:]
+        watched = self._watched
+        if not args:
+            if not watched:
+                print("[watch] no files — /watch <file> [file ...]")
+            for p in watched:
+                path = p if os.path.isabs(p) else os.path.join(WORKDIR, p)
+                size = f"{os.path.getsize(path):,} bytes" if os.path.isfile(path) else "not found"
+                print(f"  {p}  ({size})")
+            return
+        if args[0] == "clear":
+            if len(args) == 1:
+                n = len(watched)
+                watched.clear()
+                _ok(f"[watch] cleared ({n} file(s))")
+                return
+            for p in args[1:]:
+                if p in watched:
+                    watched.remove(p)
+                    _ok(f"[watch] {p} no longer watched")
+                else:
+                    print(f"[watch] not watched: {p}")
+            return
+        for p in args:
+            path = p if os.path.isabs(p) else os.path.join(WORKDIR, p)
+            if not os.path.isfile(path):
+                _err(f"[watch] file not found: {p}")
+            elif p in watched:
+                print(f"[watch] already watched: {p}")
+            else:
+                watched.append(p)
+                _ok(f"[watch] {p} — its current content goes with every request")
+
+    def _watch_files(self) -> list:
+        files = list(getattr(self, "_watched", []))
+        for p in getattr(self, "_agent_watch", None) or []:
+            if p not in files:
+                files.append(p)
+        return files
+
+    def _watch_block(self) -> str:
+        """The watched files as they are on disk now; "" when none."""
+        parts = []
+        for p in self._watch_files():
+            path = p if os.path.isabs(p) else os.path.join(WORKDIR, p)
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            except OSError:
+                parts.append(f"[file: {p} — not found]")
+                continue
+            parts.append(f"[file: {p}]\n```\n{text}{'' if text.endswith(chr(10)) else chr(10)}```")
+        if not parts:
+            return ""
+        return ("[watched files — their current content, read just now; older copies above are outdated]\n"
+                + "\n".join(parts))
+
+    def _with_watched(self, messages: list) -> list:
+        """A copy of messages for one request: the watched files go in front of the last
+        user message, in that same message (two user messages in a row break some chat
+        templates). The stored messages are not touched."""
+        block = self._watch_block()
+        if not block:
+            return messages
+        out = list(messages)
+        for i in range(len(out) - 1, -1, -1):
+            if out[i].get("role") == "user" and isinstance(out[i].get("content"), str):
+                out[i] = dict(out[i], content=block + "\n\n" + out[i]["content"])
+                return out
+        return out + [{"role": "user", "content": block}]
+
+    def _watch_changed(self, cmd: str):
+        """Agent --watch: a file a command just wrote is watched from now on."""
+        if getattr(self, "_agent_watch", None) is None:
+            return
+        words = cmd.split()
+        if not words or words[0] not in self._WATCH_WRITE_VERBS:
+            return
+        name = next((w for w in words[1:] if not w.startswith("-")), "")
+        path = name if os.path.isabs(name) else os.path.join(WORKDIR, name)
+        if name and os.path.isfile(path) and name not in self._agent_watch and name not in self._watched:
+            self._agent_watch.append(name)
+
     def _cmd_read(self, user_input: str):
         ln = user_input.split()[0] == "/readln"
         tokens = user_input.split()[1:]
         if not tokens:
             cmd = "/readln" if ln else "/read"
-            print(f"usage: {cmd} <file> [file2 ...] [start-end]")
+            print(f"NOT DONE - WRONG COMMAND FORMAT\nusage: {cmd} <file> [file2 ...] [start-end]")
             return
         # expand comma-separated tokens (e.g. from {{find_files}} or {{map_files}})
         expanded = []
@@ -6805,7 +8124,21 @@ advanced_tools =
             if m and len(tokens) == 2:
                 start, end = int(m.group(1)), int(m.group(2))
                 tokens = tokens[:-1]
+        # agent --watch: a file is read whole and watched, a line range too — a model has no
+        # way to know which lines it needs (gpt-oss read "base.py 950-1010" from memory
+        # and "AL01.py 1-200" from habit); without a map of definitions a range is a guess
+        watching = (self._in_agent and getattr(self, "_agent_watch", None) is not None
+                    and not ln and not self._capturing)
+        if watching:   # "1 200", "1-200" after the names: line numbers, not files
+            tokens = [t for t in tokens if not re.fullmatch(r"\d+(?:-\d+)?", t)] or tokens
         for path in tokens:
+            if watching and os.path.isfile(path if os.path.isabs(path) else os.path.join(WORKDIR, path)):
+                # the content comes with the next request, current, once
+                if path not in self._agent_watch and path not in self._watched:
+                    self._agent_watch.append(path)
+                whole = " (whole file, the line range is not needed)" if start is not None else ""
+                print(f"[file: {path} — watched{whole}: its current content is shown with every message]")
+                continue
             try:
                 content, total = read_file(path, start, end, line_numbers=ln)
                 self._stats["files_read"] += 1
@@ -6837,6 +8170,48 @@ advanced_tools =
             except (OSError, ValueError) as e:
                 _err(e)
 
+    # ── /smartread ───────────────────────────────────────────────────────────────
+
+    def _cmd_smartread(self, user_input: str):
+        """/smartread <file> [file2 ...] <N> [mode] [-- <query>]: each file within N tokens,
+        the lines chosen with no LLM call (smartread.py: bm25, dp, tr and their votes).
+        The query is the text after --, else the last question in the context."""
+        import smartread as _sr
+        head, _, query = user_input.partition(" -- ")
+        tokens = head.split()[1:]
+        budget = next((int(t) for t in tokens if t.isdigit()), None)
+        mode = next((t for t in tokens if t in _sr.MODES), "votes")
+        files = [t for t in tokens if not t.isdigit() and t not in _sr.MODES]
+        if not files or not budget:
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /smartread <file> [file2 ...] <N tokens per file> "
+                  f"[{'|'.join(_sr.MODES)}] [-- <query>]")
+            return
+        if not query.strip():
+            query = next((m["content"] for m in reversed(self.messages)
+                          if m["role"] == "user" and not m["content"].startswith("[")), "")
+        results = []
+        for path in dict.fromkeys(files):                  # the order given: magura's, best first
+            full = path if os.path.isabs(path) else os.path.join(WORKDIR, path)
+            try:
+                with open(full, encoding="utf-8", errors="replace") as f:
+                    lines = f.read().splitlines()
+            except FileNotFoundError:
+                print(f"file not found: {path}")
+                continue
+            except OSError as e:
+                _err(e)
+                continue
+            self._stats["files_read"] += 1
+            results.append((path, lines, _sr.select(lines, query, budget, mode)))
+        if not results:
+            return
+        text = _sr.render_files(results, budget, mode)
+        if self._capturing or self._in_agent:
+            print(text)                                    # an agent / a "-> var" takes it from stdout
+        else:
+            self.messages.append({"role": "user", "content": text})
+            _ok(f"context: injected {text.splitlines()[0][1:-1]} (~{len(text) // 4} tokens)")
+
     # ── /sec ───────────────────────────────────────────────────────────────────
 
     def _cmd_sec(self, user_input: str):
@@ -6850,7 +8225,7 @@ advanced_tools =
         }
         parts = user_input.split(None, 3)
         if len(parts) < 3:
-            print("usage: /sec [mode] <file> <pattern | line N>")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /sec [mode] <file> <pattern | line N>")
             print("  md     — # heading hierarchy")
             print("  mplan  — markdown numbered list with indented sub-bullets")
             print("  ind    — indentation depth (Python, YAML)")
@@ -6935,7 +8310,7 @@ advanced_tools =
         import base64
         tokens = user_input.split()
         if len(tokens) < 2:
-            print("usage: /view [--keep] <image> [image2 ...] [prompt]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /view [--keep] <image> [image2 ...] [prompt]")
             print("       supported: png jpg jpeg gif webp bmp")
             print("       --keep  retain image in context after reply (default: strip)")
             return
@@ -6985,7 +8360,7 @@ advanced_tools =
             self.messages.append(msg)
             if has_prompt:
                 self._sep("AI")
-                reply = self._stream_chat(self._ctx_window_projection(self.messages))
+                reply = self._stream_chat(self._with_watched(self._ctx_window_projection(self.messages)))
                 print()
                 if reply:
                     self.last_reply = reply
@@ -7069,14 +8444,14 @@ advanced_tools =
         _cmd_edit) delegates here instead of re-implementing it."""
         tokens = user_input.split()
         if len(tokens) < 2:
-            print("usage: /edit_code <file> [line|start-end]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /edit_code <file> [line|start-end]")
             return
         path = tokens[1]
         line_start = line_end = None
         if len(tokens) > 2:
             m = re.match(r'^(\d+)(?:-(\d+))?$', tokens[2])
             if not m:
-                print("usage: /edit_code <file> [line|start-end]")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /edit_code <file> [line|start-end]")
                 return
             line_start = int(m.group(1))
             line_end = int(m.group(2)) if m.group(2) else None
@@ -7097,7 +8472,7 @@ advanced_tools =
         it; use /edit_code directly to skip the keyword requirement."""
         tokens = user_input.split()
         if len(tokens) < 3:
-            print("usage: /edit <file> <line>  |  /edit <file> [line] code")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /edit <file> <line>  |  /edit <file> [line] code")
             return
         path = tokens[1]
         rest = tokens[2:]
@@ -7190,13 +8565,13 @@ advanced_tools =
         instead of re-implementing it."""
         tokens = user_input.split()
         if len(tokens) < 3:
-            print("usage: /insert_code <file> <line>")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /insert_code <file> <line>")
             return
         path = tokens[1]
         try:
             line_n = int(tokens[2])
         except ValueError:
-            print("usage: /insert_code <file> <line>  — line must be a number")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /insert_code <file> <line>  — line must be a number")
             return
         if not self.last_reply:
             print("no AI response yet")
@@ -7208,6 +8583,75 @@ advanced_tools =
         text = "\n".join(_strip_line_numbers(raw.splitlines()))
         self._apply_insert(path, line_n, text)
 
+    def _cmd_def(self, user_input: str):
+        """/replace_def <file> [name|line] and /add_def <file> [after] — the
+        code block of the last reply goes in as one whole definition. The
+        model writes no line numbers and no old text: def_span finds the place
+        (any language, no parser) and refuses a block whose brackets do not
+        match the definition it replaces."""
+        import def_span
+        tokens = user_input.split()
+        cmd = tokens[0]
+        add = cmd == "/add_def"
+        if len(tokens) < 2:
+            print(f"NOT DONE - WRONG COMMAND FORMAT\nusage: {cmd} <file> [{'after' if add else 'name|line'}]")
+            return
+        path = tokens[1]
+        target = tokens[2] if len(tokens) > 2 else None
+        found, by_action = _blocks_before_action(self.last_reply or "", user_input)
+        blocks = ["\n".join(_strip_line_numbers(b.splitlines())) for b in found]
+        if by_action:          # the latest block before the ACTION is chosen first
+            blocks = blocks[::-1]
+        if not blocks:
+            _err(f"[{cmd[1:]}] no ``` code block in the last reply — write the whole "
+                 f"definition in one ``` block, then {cmd} {path}")
+            return
+        ext = os.path.splitext(path)[1].lower()
+        named = [b for b in blocks if not add and target and not target.isdigit()
+                 and any(def_span.def_name(l, ext) == target for l in b.splitlines()[:5])]
+        block = (named or [b for b in blocks if any(def_span.def_name(l, ext) for l in b.splitlines()[:5])]
+                 or blocks)[0]
+        try:
+            with open(path, encoding="utf-8", newline="") as f:
+                text = f.read()
+        except FileNotFoundError:
+            if not add:
+                _err(f"[replace_def] {path} not found — use /save_code to create a file")
+                return
+            text = ""
+        except OSError as e:
+            _err(e); return
+        try:
+            if add:
+                new_text, at, name = def_span.add_def(text, block, path, after=target)
+                done = f"[add_def] {name or 'block'} added at line {at + 1} of {path}"
+            else:
+                new_text, start, end, name = def_span.replace_def(text, block, path, target=target)
+                done = f"[replace_def] {name}: lines {start + 1}-{end + 1} of {path} replaced"
+        except def_span.SpanError as e:
+            _err(f"[{cmd[1:]}] {e}")
+            return
+        if new_text == text:
+            _err(f"[{cmd[1:]}] no change: the code block is the same as {name or 'that code'} "
+                 f"in {path} now — {path} is unchanged")
+            return
+        for dline in difflib.unified_diff(text.splitlines(), new_text.splitlines(),
+                                          fromfile=f"{path} (current)", tofile=f"{path} (new)",
+                                          lineterm="", n=2):
+            print(_cdiff(dline))
+        if self._confirm("  apply? [Y/n]:"):
+            try:
+                parent = os.path.dirname(path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(path, "w", encoding="utf-8", newline="") as f:
+                    f.write(new_text)
+                _ok(done)
+            except OSError as e:
+                _err(e)
+        else:
+            print("[skipped]")
+
     def _cmd_insert(self, user_input: str):
         """Legacy /insert <file> <line> [code|inline text]. The
         extract-and-insert logic lives in _cmd_insert_code — when the
@@ -7218,13 +8662,13 @@ advanced_tools =
         tokens = user_input.split()
         # /insert <file> <line> [code]
         if len(tokens) < 3:
-            print("usage: /insert <file> <line> [code]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /insert <file> <line> [code]")
             return
         path = tokens[1]
         try:
             line_n = int(tokens[2])
         except ValueError:
-            print("usage: /insert <file> <line> [code]  — line must be a number")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /insert <file> <line> [code]  — line must be a number")
             return
         has_code   = len(tokens) > 3 and tokens[3].lower() == "code"
         if self._in_agent and not has_code:
@@ -7257,7 +8701,7 @@ advanced_tools =
         start = end = None
         hint = ""
         if not path:
-            print("usage: /fix <file> [start-end] [hint]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /fix <file> [start-end] [hint]")
             return
         if len(parts) >= 2:
             if re.match(r'^\d+-\d+$', parts[1]):
@@ -7325,7 +8769,7 @@ advanced_tools =
         start = end = None
         hint = ""
         if not path:
-            print(f"usage: {usage_cmd} <file> <line or start-end> [-w N] [hint]")
+            print(f"NOT DONE - WRONG COMMAND FORMAT\nusage: {usage_cmd} <file> <line or start-end> [-w N] [hint]")
             return
         if len(parts) >= 2:
             m = re.match(r'^(\d+)(?:-(\d+))?$', parts[1])
@@ -7336,7 +8780,7 @@ advanced_tools =
             else:
                 hint = " ".join(parts[1:])
         if start is None and not hint:
-            print(f"usage: {usage_cmd} <file> [line or start-end] [-w N] [hint]")
+            print(f"NOT DONE - WRONG COMMAND FORMAT\nusage: {usage_cmd} <file> [line or start-end] [-w N] [hint]")
             return
         tag = usage_cmd[1:]   # "fim" or "fimctx" — for status messages below
         # extract -w <window> from hint
@@ -7571,7 +9015,7 @@ advanced_tools =
 
         if sub in ("before", "after"):
             if len(parts) < 4:
-                print("usage: /hook before|after <cmd> <script>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /hook before|after <cmd> <script>")
                 return
             cmd    = parts[2]
             script = parts[3]
@@ -7580,12 +9024,12 @@ advanced_tools =
             _ok(f"[hook] {sub} {cmd} → {script}")
             return
 
-        print("usage: /hook before|after <cmd> <script>  |  /hook list  |  /hook clear [before|after [cmd]]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /hook before|after <cmd> <script>  |  /hook list  |  /hook clear [before|after [cmd]]")
 
     def _cmd_bkup(self, user_input: str):
         parts = user_input.split(None, 2)
         if len(parts) < 3:
-            print("usage: /bkup save <file>  |  /bkup restore <file>")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /bkup save <file>  |  /bkup restore <file>")
             return
         sub, path = parts[1], parts[2]
         bkup_path = path + ".bkup"
@@ -7686,7 +9130,7 @@ advanced_tools =
         tokens = user_input.split()
         path = tokens[1] if len(tokens) > 1 else ""
         if not path:
-            print("usage: /patch_code <file>")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /patch_code <file>")
             return
         if not self.last_reply:
             print("no AI response yet")
@@ -7706,7 +9150,7 @@ advanced_tools =
         start = end = None
         hint = ""
         if not path:
-            print("usage: /patch <file> [start-end] [hint]  |  /patch <file> code")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /patch <file> [start-end] [hint]  |  /patch <file> code")
             return
 
         # /patch <file> code — apply SEARCH/REPLACE block from last AI reply
@@ -7766,9 +9210,17 @@ advanced_tools =
                 if dirpart:
                     os.makedirs(dirpart, exist_ok=True)
                 if action == "overwrite":
+                    old = None
+                    if os.path.isfile(path):
+                        with open(path, encoding="utf-8", errors="replace") as f:
+                            old = f.read()
                     with open(path, "w", encoding="utf-8") as f:
                         f.write(content)
-                    print(f"saved → {path}")
+                    if old is None or old == content:
+                        print(f"saved → {path}")
+                    else:   # what the overwrite did, for the model as much as for the person (exp15.3:
+                            # granite saved three new functions as calc.py and believed it had added them)
+                        print(f"saved → {path} (it existed: overwritten)\n" + _overwrite_diff(path, old, content))
                 elif action == "append_below":
                     with open(path, "a", encoding="utf-8") as f:
                         f.write(content)
@@ -7815,11 +9267,21 @@ advanced_tools =
         files = [t for t in tokens if t.lower() not in _MODE_KEYWORDS]
         flags = {t.lower() for t in tokens if t.lower() in _MODE_KEYWORDS}
         action = self._save_mode_from_flags(flags)
+        in_agent = getattr(self, "_in_agent", False)
+        if in_agent and files:
+            # an ACTION line can run on into prose: keep the names that look like files
+            # (a dot extension or a folder part); with none, only the first word (Makefile)
+            files = [f.strip("`'\"") for f in files]
+            pathy = [f for f in files if re.search(r'[\\/]|\.[A-Za-z0-9_]{1,10}$', f)]
+            if len(pathy) < len(files):
+                dropped = [f for f in files if f not in pathy][:6]
+                files = pathy or files[:1]
+                _warn(f"[save_code] not file names, left out: {' '.join(dropped)}")
 
         if not files:
             named = [(fn, content) for fn, content in _extract_named_code_blocks(self.last_reply) if fn]
             if not named:
-                print("usage: /save_code <file> [file2 ...] [mode]")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /save_code <file> [file2 ...] [mode]")
                 print("       /save_code  (no file) needs at least one named fence, "
                       "e.g. ```python main.py ... ```  or  ```main.py ... ```")
                 return
@@ -7828,7 +9290,15 @@ advanced_tools =
             self._write_saved_files(files, contents, action)
             return
 
-        blocks = _extract_all_code_blocks(self.last_reply) or [self.last_reply]
+        blocks, by_action = _blocks_before_action(self.last_reply, user_input)
+        if by_action and len(blocks) > len(files):
+            blocks = blocks[-len(files):]     # the blocks written right before this ACTION
+        if not blocks and in_agent:
+            # the reply itself is no file content: it overwrote calc.py with prose
+            _err(f"[save_code] no ``` code block in the last reply — write the whole file "
+                 f"in one ``` block, then /save_code {files[0]}")
+            return
+        blocks = blocks or [self.last_reply]
         contents = [blocks[i] if i < len(blocks) else blocks[-1] for i in range(len(files))]
         self._write_saved_files(files, contents, action)
 
@@ -7887,7 +9357,7 @@ advanced_tools =
         files = [t for t in tokens if t.lower() not in _MODE_KEYWORDS]
         flags = {t.lower() for t in tokens if t.lower() in _MODE_KEYWORDS}
         if not files and "code" not in flags:
-            print("usage: /save <file> [code] [overwrite|append-above|append-below|add-suffix]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /save <file> [code] [overwrite|append-above|append-below|add-suffix]")
             return
         if self._in_agent and "code" not in flags:
             _warn(f"[agent] /save {files[0] if files else ''} — missing 'code' keyword, raw reply will be saved instead of code block. "
@@ -7901,7 +9371,7 @@ advanced_tools =
             self._cmd_save_code(resynth)
             return
         if not files:
-            print("usage: /save <file> [mode]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /save <file> [mode]")
             return
         action = self._save_mode_from_flags(flags)
         contents = [self.last_reply] * len(files)
@@ -7910,7 +9380,7 @@ advanced_tools =
     def _cmd_diff(self, user_input: str):
         tokens = user_input.split()
         if len(tokens) < 3:
-            print("usage: /diff <file_a> <file_b> [-y]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /diff <file_a> <file_b> [-y]")
             return
         file_a, file_b = tokens[1], tokens[2]
         inject = "-y" in tokens
@@ -8054,6 +9524,20 @@ advanced_tools =
             toks = rest.strip().split(None, 1)
             from_ctx = toks and toks[0] == "ctx"
             name_arg = (toks[1] if len(toks) > 1 else "") if from_ctx else rest.strip()
+            # /script create ctx <name> --from <saved context>: rebuilt from a context file
+            ctx_file = ""
+            fm = re.search(r'\s*--from\s+(\S+)', name_arg) if from_ctx else None
+            if fm:
+                ctx_file, name_arg = fm.group(1), (name_arg[:fm.start()] + name_arg[fm.end():]).strip()
+                if not os.path.isfile(ctx_file):
+                    for d in (CTX_DIR, os.path.join(PROJECTS_DIR, self._proj_key or "")):
+                        cand = os.path.join(d, ctx_file)
+                        if os.path.isfile(cand) or os.path.isfile(cand + ".txt"):
+                            ctx_file = cand if os.path.isfile(cand) else cand + ".txt"
+                            break
+                if not os.path.isfile(ctx_file):
+                    _err(f"[script] no saved context {fm.group(1)!r} (looked in ., {CTX_DIR}, the active /proj)")
+                    return
 
             name = name_arg or self._prompt_input("  script name:")
             if not name:
@@ -8069,16 +9553,20 @@ advanced_tools =
             os.makedirs(os.path.dirname(path), exist_ok=True)
 
             if from_ctx:
-                if not self.cmd_history:
-                    print("[script] no commands recorded this session")
+                if ctx_file:
+                    lines = recipe_from_ctx(open(ctx_file, encoding="utf-8", errors="replace").read())
+                    source = f"the saved context {ctx_file}"
+                elif self.cmd_history:
+                    lines, source = recipe_lines(self.cmd_history), "session history"
+                else:
+                    print("[script] no commands or questions recorded this session")
                     return
                 with open(path, "w", encoding="utf-8") as f:
-                    for cmd in self.cmd_history:
-                        f.write(cmd + "\n")
+                    f.write("\n".join(lines) + "\n")
                 self._script_file = path
-                print(f"[script] created '{name}' from session history ({len(self.cmd_history)} step(s)):")
-                for cmd in self.cmd_history:
-                    print(f"  {cmd}")
+                print(f"[script] created '{name}' from {source} ({len(lines)} line(s)):")
+                for line in lines:
+                    print(f"  {line}")
             else:
                 open(path, "w").close()
                 self._script_file = path
@@ -8129,7 +9617,7 @@ advanced_tools =
             if not _need_script():
                 return
             if not rest:
-                print("usage: /script add <command>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /script add <command>")
                 return
             with open(self._script_file, "a", encoding="utf-8") as f:
                 f.write(rest + "\n")
@@ -8179,7 +9667,7 @@ advanced_tools =
             # always starts at pc=0 regardless of any saved #POS (fresh run each time)
             auto_yes, filename, params = _parse_script_apply_args("-y " + rest if rest else "-y")
             if not filename:
-                print("usage: /script run <file> [key=value ...]")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /script run <file> [key=value ...]")
                 return
             # resolve numeric index → actual path (same list as /script list|open|show)
             if filename.isdigit():
@@ -8263,15 +9751,17 @@ advanced_tools =
 
             suffix = "— auto-applying all" if auto_yes else "— Y/n/q per step"
             print(f"script: {len(content)} line(s) {suffix}")
+            # -y is this run's default; the session mode (/yes, Shift+Tab / F2 while it
+            # runs) wins, live — every question below reads _APPROVAL, not auto_yes
             original_confirm = self._confirm
             if auto_yes:
-                self._confirm = lambda prompt, ctx_add="", **kw: (self._note_offered(ctx_add), True)[1]
                 self._auto_apply = True
             was_script_auto = getattr(self, "_script_auto", False)
             self._script_auto = auto_yes or was_script_auto
 
             MAX_STEPS = 1000   # loop-safety cap — a runaway GATE loop stops here
             executed  = 0
+            _APPROVAL.push(auto_yes)
             try:
                 while pc < len(content):
                     raw      = content[pc].rstrip("\n")
@@ -8319,7 +9809,7 @@ advanced_tools =
                     cmd_str = _apply_params(text, self._vars)
                     self._sep(f"Step [{executed}] line {pc + 1}")
                     print(cmd_str)
-                    if not auto_yes:
+                    if not _APPROVAL.auto():
                         ans = self._prompt_input("  run? [Y/n/q]:")
                         if ans.lower() == "q":
                             print("[stopped]")
@@ -8338,6 +9828,7 @@ advanced_tools =
                     if persist:
                         _save_pos(content, pc, self._script_file)
             finally:
+                _APPROVAL.pop()
                 self._confirm = original_confirm
                 self._auto_apply = False
                 self._script_auto = was_script_auto
@@ -8346,7 +9837,7 @@ advanced_tools =
                 _clear_pos(_load_script(self._script_file), self._script_file)
 
         else:
-            print("usage: /script list | help [N] | open [N] | create | show [N] | run <file> | add <cmd> | clear | reset | reapply | refresh | apply [-y]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /script list | help [N] | open [N] | create | show [N] | run <file> | add <cmd> | clear | reset | reapply | refresh | apply [-y]")
 
     # ── /command: a named script with its own help, run in a sandbox of settings ──
     # A command is a script in .1bcoder/command/<name>.txt (or ~/.1bcoder/command/):
@@ -8390,7 +9881,7 @@ advanced_tools =
         if sub == "help":
             ref = parts[2].strip() if len(parts) > 2 else ""
             if not ref:
-                print("usage: /command help <name|N>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /command help <name|N>")
                 return
             name, path = self._command_path(ref)
             if not path:
@@ -8576,7 +10067,7 @@ advanced_tools =
         elif sub == "delete":
             name = rest
             if not name:
-                print("usage: /prompt delete <name>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /prompt delete <name>")
                 return
             entries = _load_prompts()
             new = [(n, t) for n, t in entries if n != name]
@@ -8589,7 +10080,7 @@ advanced_tools =
             print(f"[prompt] deleted: {name}")
 
         else:
-            print("usage: /prompt save <name> | /prompt load [N] | /prompt list | /prompt delete <name>")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /prompt save <name> | /prompt load [N] | /prompt list | /prompt delete <name>")
 
     # ── /proc helpers ──────────────────────────────────────────────────────────
 
@@ -8602,8 +10093,8 @@ advanced_tools =
         """
         if name.startswith("jev:"):
             return self._jev_bound(name, input_text)
-        try:
-            parts = shlex.split(name)
+        try:   # a Windows path keeps its backslashes (shlex ate them: C:\a\b.md -> C:ab.md)
+            parts = shlex.split(name.replace("\\", "\\\\") if os.name == "nt" else name)
         except ValueError:
             parts = name.split()
         name_only = parts[0]
@@ -8616,13 +10107,15 @@ advanced_tools =
                     return ""
                 input_text = self.last_translated_reply
             else:
-                if not self.last_reply:
+                # no reply yet, but arguments: the proc may work on them alone
+                # (/proc run md README.md renders the file) — it gets an empty stdin
+                if not self.last_reply and not extra_args:
                     print("[proc] no LLM reply yet")
                     return ""
-                input_text = self.last_reply
+                input_text = self.last_reply or ""
         fname = name_only if name_only.endswith(".py") else name_only + ".py"
         path = None
-        for d in (PROC_DIR, LOCAL_PROC_DIR):
+        for d in (LOCAL_PROC_DIR, PROC_DIR):   # the project's copy first, as for agents and scripts
             p = os.path.join(d, fname)
             if os.path.isfile(p):
                 path = p
@@ -8637,8 +10130,11 @@ advanced_tools =
         proc_env["BCODER_CTX_MAX"]  = str(ctx_max)
         proc_env["BCODER_CTX_PCT"]  = str(int(ctx_used * 100 / ctx_max) if ctx_max else 0)
         proc_env["BCODER_WORKDIR"]  = WORKDIR
+        proc_env.setdefault("PYTHONIOENCODING", "utf-8")   # read back as utf-8 below; cp1252 turned "—" into "?"
         if self._current_task:
             proc_env["BCODER_TASK"] = self._current_task
+        if getattr(self, "_agent_tool_names", None):
+            proc_env["BCODER_AGENT_TOOLS"] = ",".join(self._agent_tool_names)
         if self._in_agent and self._agent_msgs:
             agent_used  = sum(len(m.get("content", "")) // 4 for m in self._agent_msgs)
             agent_limit = self._agent_ctx or ctx_max
@@ -9112,7 +10608,7 @@ advanced_tools =
         if sub == "setup":
             raw = " ".join(parts[2:]).strip() if len(parts) > 2 else ""
             if not raw:
-                print("usage: /visual setup host:<url> model:<name> [timeout:<s>] [profile:<name>]")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /visual setup host:<url> model:<name> [timeout:<s>] [profile:<name>]")
                 print("  e.g.  /visual setup host:localhost:11434 model:moondream:v2")
                 print("        /visual setup profile:moondream")
                 return
@@ -9187,7 +10683,7 @@ advanced_tools =
                     self.messages.append({"role": "user", "content": inject_text})
             return
 
-        print("usage: /visual setup | status | explain <image> [prompt] [-y]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /visual setup | status | explain <image> [prompt] [-y]")
 
     def _cmd_web_engine(self, args: list):
         """/web engine — numbered list; a number (typed now or given) becomes the default.
@@ -9266,7 +10762,7 @@ advanced_tools =
                 raw = raw[em.end():]
             term = raw.strip()
             if not term:
-                print("usage: /web search [-e engine] <term> [-> varname]"); return
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /web search [-e engine] <term> [-> varname]"); return
             ws = _websearch()
             engine = engine or ws.default_engine(ws.load_settings())
             print(f"[web] searching ({engine}): {term} ...")
@@ -9300,7 +10796,7 @@ advanced_tools =
                 except ValueError: pass
             url = raw.strip()
             if not url:
-                print("usage: /web fetch <url> [-n 4000]"); return
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /web fetch <url> [-n 4000]"); return
             marker = f"[WEB CONTENT from {url}]"
             if any(isinstance(m.get("content"), str) and m["content"].startswith(marker)
                    for m in ctx):
@@ -9320,7 +10816,7 @@ advanced_tools =
             print(f"[web] {len(text)} chars injected into context")
             return
 
-        print("usage: /web search <term> [-> varname]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /web search <term> [-> varname]")
         print("       /web fetch <url> [-n 4000]")
 
     # ── /flow ───────────────────────────────────────────────────────────────
@@ -9399,7 +10895,7 @@ advanced_tools =
         if sub == "help":
             name = parts[2].strip() if len(parts) > 2 else ""
             if not name:
-                print("usage: /flow help <name>"); return
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow help <name>"); return
             path = _find_flow(name)
             if not path:
                 print(f"[flow] '{name}' not found — use /flow list"); return
@@ -9426,12 +10922,20 @@ advanced_tools =
             print(f"[flow] load error: {e}"); return
         if not hasattr(mod, "run"):
             print(f"[flow] '{name}.py' has no run(chat, args) function"); return
+        # a flow asks with the plain input(): while it runs, its approval questions follow
+        # the session mode (/yes, Shift+Tab / F2) and the key watcher keeps off its keys
+        own_input = _builtins.input
+        _builtins.input = _approval_builtin_input
+        _APPROVAL.push(False)
         try:
             mod.run(self, args)
         except Exception as e:
             import traceback
             print(f"[flow] runtime error: {e}")
             traceback.print_exc()
+        finally:
+            _APPROVAL.pop()
+            _builtins.input = own_input
 
     def _translate_activate(self):
         pass  # translation is handled inline in the main loop via translate.json
@@ -9499,7 +11003,7 @@ Config stored in ~/.1bcoder/translate.json
         if sub == "setup":
             raw = " ".join(parts[2:]).strip() if len(parts) > 2 else ""
             if not raw:
-                print("usage: /translate setup [lang:uk] [mode:lm] [host:<url>] [model:<name>] [profile:<name>]")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /translate setup [lang:uk] [mode:lm] [host:<url>] [model:<name>] [profile:<name>]")
                 print("  All parameters optional — unset ones keep existing values from translate.json")
                 print("  e.g. /translate setup lang:uk mode:lm host:192.168.0.229:11434 model:translategemma:4b")
                 print("       /translate setup host:openai://192.168.0.229:1234")
@@ -9656,7 +11160,7 @@ Config stored in ~/.1bcoder/translate.json
                 print("[translate] translation returned empty result — check language code or network")
             return
 
-        print("usage: /translate setup [lang:uk] [mode:lm] [host:<url>] [model:<name>] [profile:<name>]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /translate setup [lang:uk] [mode:lm] [host:<url>] [model:<name>] [profile:<name>]")
         print("       /translate on | off | status")
         print("       /translate last [mode:<m>] [lang:<code>]")
 
@@ -9699,7 +11203,7 @@ Config stored in ~/.1bcoder/translate.json
         elif sub == "help":
             name = rest.split()[0] if rest else ""
             if not name:
-                print("usage: /proc help <name>"); return
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /proc help <name>"); return
             fname = name if name.endswith(".py") else name + ".py"
             path = next((os.path.join(d, fname) for d in (LOCAL_PROC_DIR, PROC_DIR)
                          if os.path.isfile(os.path.join(d, fname))), None)
@@ -9715,7 +11219,7 @@ Config stored in ~/.1bcoder/translate.json
 
         elif sub == "run":
             if not rest:
-                print("usage: /proc run <name> [-f <file>]")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /proc run <name> [-f <file>]")
                 return
             # parse optional -f <file> flag
             file_input = None
@@ -9748,7 +11252,7 @@ Config stored in ~/.1bcoder/translate.json
                     rest = rest_parts[1]
                     rest_parts = rest.split(None, 1)
                 if rest_parts[0] != "on" or len(rest_parts) < 2:
-                    print(f"usage: /proc {sub} on <name> [args...]")
+                    print(f"NOT DONE - WRONG COMMAND FORMAT\nusage: /proc {sub} on <name> [args...]")
                     return
                 rest = rest_parts[1]
             target_list = (self._proc_before      if sub == "before"
@@ -9766,7 +11270,7 @@ Config stored in ~/.1bcoder/translate.json
             name_part = _rest_parts[0]
             extra_args = _rest_parts[1:]
             fname = name_part if name_part.endswith(".py") else name_part + ".py"
-            path = next((os.path.join(d, fname) for d in (PROC_DIR, LOCAL_PROC_DIR)
+            path = next((os.path.join(d, fname) for d in (LOCAL_PROC_DIR, PROC_DIR)
                          if os.path.isfile(os.path.join(d, fname))), None)
             if not path:
                 print(f"[proc] not found: {fname}")
@@ -9840,7 +11344,7 @@ Config stored in ~/.1bcoder/translate.json
                 print("[proc] no persistent processor active")
 
         else:
-            print("usage: /proc list | help <name> | run <name> | on <name> | off | new <name>")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /proc list | help <name> | run <name> | on <name> | off | new <name>")
 
     # ── /jev ────────────────────────────────────────────────────────────────────
     # Decision models (Ollama /v1/systemone): LLM generates -> jev perceives ->
@@ -9980,7 +11484,7 @@ Config stored in ~/.1bcoder/translate.json
                         self._jev_out(f"     {k:<20} {p:.3f}")
                 return
             if text.startswith('/jev "') or text.startswith("/jev “"):
-                print('usage: /jev "<question>" [options: a, b, c]')
+                print('NOT DONE - WRONG COMMAND FORMAT\nusage: /jev "<question>" [options: a, b, c]')
                 return
 
             if sub in ("", "help"):
@@ -10006,7 +11510,7 @@ Config stored in ~/.1bcoder/translate.json
 
             elif sub == "show":
                 if len(parts) < 3:
-                    print("usage: /jev show <rubric|N>"); return
+                    print("NOT DONE - WRONG COMMAND FORMAT\nusage: /jev show <rubric|N>"); return
                 scope, name, path, raw = jev.read_rubric(parts[2], WORKDIR)
                 r = jev.normalize_rubric(raw, name, path, scope)   # placeholders as written
                 settings = jev.load_settings()
@@ -10083,10 +11587,10 @@ Config stored in ~/.1bcoder/translate.json
                 rest = parts[2:]
                 if gate:
                     if not rest or rest[0] != "on" or len(rest) < 2:
-                        print("usage: /jev gate on <rubric|N>"); return
+                        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /jev gate on <rubric|N>"); return
                     rest = rest[1:]
                 if not rest:
-                    print(f"usage: /jev {'gate on' if gate else 'on'} <rubric|N>"); return
+                    print(f"NOT DONE - WRONG COMMAND FORMAT\nusage: /jev {'gate on' if gate else 'on'} <rubric|N>"); return
                 # asks for missing {{params}} now; the binding re-reads /var on each run
                 r = self._jev_load_rubric(rest[0])
                 if any(c["kind"] != "regex" for c in r["criteria"]):
@@ -10190,7 +11694,7 @@ Config stored in ~/.1bcoder/translate.json
                 self._jev_out(f"  {i:>2}. {mdl['name']:<28} {info}{unv}{mark}")
         elif sub == "set":
             if len(args) < 2:
-                print("usage: /jev model set <name|N>"); return
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /jev model set <name|N>"); return
             key = args[1]
             try:
                 models = jev.list_models(host)
@@ -10220,7 +11724,7 @@ Config stored in ~/.1bcoder/translate.json
             jev.save_settings(s)
             self._jev_out(f"[jev] model = {key}  (saved to {jev.SETTINGS_FILE})", _GREEN)
         else:
-            print("usage: /jev model | /jev model list | /jev model set <name|N>")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /jev model | /jev model list | /jev model set <name|N>")
 
     # ── /loop ───────────────────────────────────────────────────────────────────
     # Stream from anything (dir / file / last output / a command), act on every
@@ -10543,7 +12047,7 @@ Config stored in ~/.1bcoder/translate.json
                 self._save_prompt(prompt_name, text)
         self.messages.append({"role": "user", "content": text})
         self._sep("AI")
-        reply = self._stream_chat(self._ctx_window_projection(self.messages))
+        reply = self._stream_chat(self._with_watched(self._ctx_window_projection(self.messages)))
         if reply:
             self.last_reply = reply
             self._last_output = reply
@@ -10589,7 +12093,7 @@ Config stored in ~/.1bcoder/translate.json
         sub   = parts[1].strip() if len(parts) > 1 else ""
 
         if not sub:
-            print("usage: /role <persona> | /role show | /role clear | "
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /role <persona> | /role show | /role clear | "
                   "/role save <name> | /role list | /role load <N|name>")
             return
 
@@ -10690,7 +12194,7 @@ Config stored in ~/.1bcoder/translate.json
         if sub == "set":
             name = arg2
             if not name:
-                print("usage: /var set <name> [<proc_key> | =<literal>]")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /var set <name> [<proc_key> | =<literal>]")
                 return
 
             # shorthand: /var set name=value  (no space around =)
@@ -10806,7 +12310,7 @@ Config stored in ~/.1bcoder/translate.json
 
         elif sub == "save":
             if not arg2:
-                print("usage: /var save <file>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /var save <file>")
                 return
             path = arg2 if os.path.isabs(arg2) else os.path.join(WORKDIR, arg2)
             # add .var extension if no extension given
@@ -10828,7 +12332,7 @@ Config stored in ~/.1bcoder/translate.json
 
         elif sub == "load":
             if not arg2:
-                print("usage: /var load <file>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /var load <file>")
                 return
             path = arg2 if os.path.isabs(arg2) else os.path.join(WORKDIR, arg2)
             if not os.path.isfile(path):
@@ -10855,7 +12359,7 @@ Config stored in ~/.1bcoder/translate.json
         elif sub == "def":
             names = parts[2:]  # all remaining tokens are variable names
             if not names:
-                print("usage: /var def <name> [<name2> ...]")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /var def <name> [<name2> ...]")
                 return
             for n in names:
                 if n not in self._vars:
@@ -10866,7 +12370,7 @@ Config stored in ~/.1bcoder/translate.json
 
         elif sub == "del":
             if not arg2:
-                print("usage: /var del <name>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /var del <name>")
                 return
             if arg2 in self._vars:
                 del self._vars[arg2]
@@ -10875,7 +12379,7 @@ Config stored in ~/.1bcoder/translate.json
                 print(f"[var] not found: {arg2}")
 
         else:
-            print("usage: /var set <name> [<key> | =<value>] | /var def <name> | /var get | /var save <file> | /var load <file> | /var extract | /var del <name>")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /var set <name> [<key> | =<value>] | /var def <name> | /var get | /var save <file> | /var load <file> | /var extract | /var del <name>")
 
     # ── /team helpers ───────────────────────────────────────────────────────────
 
@@ -11112,7 +12616,7 @@ Config stored in ~/.1bcoder/translate.json
             use_global = arg3 == "global" or arg2 == "global"
             onoff = arg3 if arg2 == "global" else arg2
             if onoff not in ("on", "off"):
-                print("usage: /config auto on|off [global]")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /config auto on|off [global]")
                 return
             cfg_path = GLOBAL_CONFIG_FILE if use_global else CONFIG_FILE
             cfg = self._load_config_file(cfg_path)
@@ -11128,7 +12632,7 @@ Config stored in ~/.1bcoder/translate.json
         elif sub == "del":
             target = arg2.lower()
             if not target:
-                print("usage: /config del model|host|ctx|var <n>|vars|param <n>|params|proc <n>|procs")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /config del model|host|ctx|var <n>|vars|param <n>|params|proc <n>|procs")
                 return
             cfg = self._load_config_file()
             if not cfg:
@@ -11142,7 +12646,7 @@ Config stored in ~/.1bcoder/translate.json
                 _ok("[config] removed: vars section")
             elif target == "var":
                 if not arg3:
-                    print("usage: /config del var <name>")
+                    print("NOT DONE - WRONG COMMAND FORMAT\nusage: /config del var <name>")
                     return
                 cfg.get("vars", {}).pop(arg3, None)
                 _ok(f"[config] removed var: {arg3}")
@@ -11151,7 +12655,7 @@ Config stored in ~/.1bcoder/translate.json
                 _ok("[config] removed: params section")
             elif target == "param":
                 if not arg3:
-                    print("usage: /config del param <name>")
+                    print("NOT DONE - WRONG COMMAND FORMAT\nusage: /config del param <name>")
                     return
                 cfg.get("params", {}).pop(arg3, None)
                 _ok(f"[config] removed param: {arg3}")
@@ -11160,7 +12664,7 @@ Config stored in ~/.1bcoder/translate.json
                 _ok("[config] removed: procs section")
             elif target == "proc":
                 if not arg3:
-                    print("usage: /config del proc <name>")
+                    print("NOT DONE - WRONG COMMAND FORMAT\nusage: /config del proc <name>")
                     return
                 cfg["procs"] = [p for p in cfg.get("procs", []) if not p.startswith(arg3)]
                 _ok(f"[config] removed proc: {arg3}")
@@ -11174,7 +12678,7 @@ Config stored in ~/.1bcoder/translate.json
                 print(f"[config] cannot write: {e}")
 
         else:
-            print("usage: /config save [file] | load [file] | show [file] | auto on|off | del <target> [name]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /config save [file] | load [file] | show [file] | auto on|off | del <target> [name]")
 
     # ── /proj helpers ────────────────────────────────────────────────────────────
 
@@ -11427,7 +12931,7 @@ Config stored in ~/.1bcoder/translate.json
             term, _, text = rest.partition(" ")
             text = text.strip()
             if not term or not text:
-                print(f"usage: /note {sub} <term> <text|$>")
+                print(f"NOT DONE - WRONG COMMAND FORMAT\nusage: /note {sub} <term> <text|$>")
                 return
             if text == "$":
                 text = (self._last_output or "").strip()
@@ -11454,7 +12958,7 @@ Config stored in ~/.1bcoder/translate.json
         elif sub == "keyword":
             term, _, kws = rest.partition(" ")
             if not term or not kws.strip():
-                print("usage: /note keyword <term> <k1,k2,...>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /note keyword <term> <k1,k2,...>")
                 return
             try:
                 all_kw = ns.add_keywords(NOTES_DIR, term, kws.split(","))
@@ -11476,7 +12980,7 @@ Config stored in ~/.1bcoder/translate.json
             add_ctx = len(tokens) > 1 and tokens[-1].lower() == "ctx"
             term = " ".join(tokens[:-1] if add_ctx else tokens)
             if not term:
-                print("usage: /note term <term> [ctx]")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /note term <term> [ctx]")
                 return
             note = ns.read(NOTES_DIR, term)
             if note is None:
@@ -11493,7 +12997,7 @@ Config stored in ~/.1bcoder/translate.json
             add_ctx = len(tokens) > 1 and tokens[-1].lower() == "ctx"
             query = " ".join(tokens[:-1] if add_ctx else tokens)
             if not query:
-                print("usage: /note search <words> [ctx]")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /note search <words> [ctx]")
                 return
             hits = ns.search(NOTES_DIR, query)
             self._note_hits = [h["note"]["term"] for h in hits]
@@ -11525,7 +13029,7 @@ Config stored in ~/.1bcoder/translate.json
                 _err(f"[note] {e}")
                 return
             if not nums:
-                print("usage: /note load <N,M>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /note load <N,M>")
                 return
             bad = [n for n in nums if not 1 <= n <= len(hits)]
             if bad:
@@ -11544,7 +13048,7 @@ Config stored in ~/.1bcoder/translate.json
             self._note_add_ctx("notes", text)
 
         else:
-            print("usage: /note def|fact <term> <text|$>  |  /note keyword <term> <k1,k2>  |  "
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /note def|fact <term> <text|$>  |  /note keyword <term> <k1,k2>  |  "
                   "/note list  |  /note term <term> [ctx]  |  /note search <words> [ctx]  |  /note load <N,M>")
 
     def _cmd_proj(self, user_input: str):
@@ -11567,7 +13071,7 @@ Config stored in ~/.1bcoder/translate.json
         if sub == "set":
             key = rest.strip()
             if not key:
-                print("usage: /proj set <key>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /proj set <key>")
                 return
             proj_dir = os.path.join(PROJECTS_DIR, key)
             try:
@@ -11634,7 +13138,7 @@ Config stored in ~/.1bcoder/translate.json
                 return
             fname = rest.strip()
             if not fname:
-                print("usage: /proj save <filename>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /proj save <filename>")
                 return
             if not self.messages:
                 print("[proj] context is empty — nothing to save")
@@ -11651,6 +13155,7 @@ Config stored in ~/.1bcoder/translate.json
                     for msg in self.messages:
                         f.write(f"=== {msg['role']} ===\n{msg['content']}\n\n")
                 _ok(f"[proj] saved {len(self.messages)} messages → {dest}")
+                self._save_recipe(dest)
             except OSError as e:
                 _err(f"cannot save: {e}")
 
@@ -11684,7 +13189,7 @@ Config stored in ~/.1bcoder/translate.json
         elif sub == "find":
             find_parts = rest.split()
             if not find_parts:
-                print("usage: /proj find <term> [-f|-c]")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /proj find <term> [-f|-c]")
                 return
             mode = "f"
             terms = []
@@ -11694,7 +13199,7 @@ Config stored in ~/.1bcoder/translate.json
                 else:
                     terms.append(p.lower())
             if not terms:
-                print("usage: /proj find <term> [-f|-c]")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /proj find <term> [-f|-c]")
                 return
             self._proj_find(" ".join(terms), mode)
 
@@ -11704,7 +13209,7 @@ Config stored in ~/.1bcoder/translate.json
                 return
             kw_parts = rest.split(None, 1)
             if len(kw_parts) < 2 or kw_parts[0] != "add":
-                print("usage: /proj keyword add <k1>, <k2>, ...")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /proj keyword add <k1>, <k2>, ...")
                 return
             new_kws = [k.strip() for k in kw_parts[1].split(",") if k.strip()]
             self._proj_update_keywords(new_kws)
@@ -11716,7 +13221,7 @@ Config stored in ~/.1bcoder/translate.json
                 return
             f_parts = rest.split(None, 1)
             if len(f_parts) < 2 or f_parts[0] != "add":
-                print("usage: /proj file add <f1>, <f2>, ...")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /proj file add <f1>, <f2>, ...")
                 return
             new_files = [f.strip() for f in f_parts[1].split(",") if f.strip()]
             self._proj_update_files(new_files)
@@ -11734,7 +13239,7 @@ Config stored in ~/.1bcoder/translate.json
                 return
             fname = rest.strip()
             if not fname:
-                print("usage: /proj load <file>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /proj load <file>")
                 return
             proj_dir = os.path.join(PROJECTS_DIR, self._proj_key)
             load_path = os.path.join(proj_dir, fname)
@@ -11755,7 +13260,7 @@ Config stored in ~/.1bcoder/translate.json
             self._route(f"/ctx load {load_path}")
 
         else:
-            print("usage: /proj set <key> | status | list | save <file> | load <file> | show")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /proj set <key> | status | list | save <file> | load <file> | show")
             print("       /proj find <term> [-f|-c] | keyword add <k1,k2> | file add <f1,f2> | index")
 
     def _cmd_doc(self, user_input: str):
@@ -11855,7 +13360,7 @@ Config stored in ~/.1bcoder/translate.json
         elif sub == "show":
             name = args[0] if args else ""
             if not name:
-                print("usage: /team show <name>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /team show <name>")
                 return
             path = self._find_team_path(name)
             if not path:
@@ -11902,7 +13407,7 @@ Config stored in ~/.1bcoder/translate.json
         elif sub == "run":
             name = args[0] if args else ""
             if not name:
-                print("usage: /team run <name> [--param k=v ...]")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /team run <name> [--param k=v ...]")
                 return
             path = self._find_team_path(name)
             if not path:
@@ -12002,14 +13507,14 @@ Config stored in ~/.1bcoder/translate.json
                 print(f"[team] all {total} worker(s) finished successfully")
 
         else:
-            print("usage: /team list | show <name> | new <name> | run <name> [--param k=v ...]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /team list | show <name> | new <name> | run <name> [--param k=v ...]")
 
     def _cmd_mcp(self, user_input: str):
         parts = user_input.split(None, 3)
         sub = parts[1] if len(parts) > 1 else ""
         if sub == "connect":
             if len(parts) < 4:
-                print("usage: /mcp connect <name> <command> [--cwd <dir>]")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /mcp connect <name> <command> [--cwd <dir>]")
                 return
             name, cmd = parts[2], parts[3]
             # extract --cwd <dir> from the command string if present
@@ -12048,7 +13553,7 @@ Config stored in ~/.1bcoder/translate.json
                     print(f"[mcp] {name}: error: {e}")
         elif sub == "call":
             if len(parts) < 3:
-                print("usage: /mcp call <server/tool> [json]")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /mcp call <server/tool> [json]")
                 return
             target = parts[2]
             args_str = parts[3] if len(parts) > 3 else ""
@@ -12089,7 +13594,7 @@ Config stored in ~/.1bcoder/translate.json
             else:
                 print(f"[mcp] unknown server '{name}'")
         else:
-            print("usage: /mcp connect <name> <cmd> [--cwd <dir>] | tools [name] | call <server/tool> {json} | disconnect <name>")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /mcp connect <name> <cmd> [--cwd <dir>] | tools [name] | call <server/tool> {json} | disconnect <name>")
 
     def _cmd_parallel(self, user_input: str):
         import concurrent.futures
@@ -12153,7 +13658,7 @@ Config stored in ~/.1bcoder/translate.json
             if sub == "show":
                 pname = words[2] if len(words) > 2 else ""
                 if not pname:
-                    print("usage: /parallel profile show <name>")
+                    print("NOT DONE - WRONG COMMAND FORMAT\nusage: /parallel profile show <name>")
                     return
                 for pf, source in ((PROFILES_FILE, "local"), (GLOBAL_PROFILES_FILE, "global")):
                     if not os.path.exists(pf):
@@ -12212,7 +13717,7 @@ Config stored in ~/.1bcoder/translate.json
             if sub == "add":
                 pname = words[2] if len(words) > 2 else ""
                 if not pname:
-                    print("usage: /parallel profile add <name>")
+                    print("NOT DONE - WRONG COMMAND FORMAT\nusage: /parallel profile add <name>")
                     return
                 existing    = _load_profile(pname) or []
                 safe_model  = self.model.replace(":", "-").replace("/", "-")
@@ -12380,7 +13885,7 @@ Config stored in ~/.1bcoder/translate.json
             ]
 
         if not workers:
-            print("usage: /parallel [list: p1, p2]  profile: name  [ctx: last|full|none]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /parallel [list: p1, p2]  profile: name  [ctx: last|full|none]")
             print("                 [file: path [-n N]]  [collect: compact [profile: name]]")
             return
 
@@ -12578,6 +14083,94 @@ Config stored in ~/.1bcoder/translate.json
                                    "content": f"[help: /{cmd}]\n{result}"})
             print(f"\n[help] /{cmd} injected into context")
 
+    # ── /? ─────────────────────────────────────────────────────────────────────
+    # Word search (BM25) over HELP_TEXT and the help of flows, procs, agents,
+    # scripts, commands, rubrics, teams and doc/*.md (help_search.py). No LLM call:
+    # the model's prompt cache stays as it is.
+
+    _QHELP_SHOW  = 3     # articles taken without a keyboard (script -y, agent)
+    _QHELP_LINES = 40    # lines per printed article
+
+    _QHELP_NUMS_RE = re.compile(r"^\d+(?:[\s,]+\d+)*$")
+
+    def _qhelp_pick(self, found: list, nums: str) -> list:
+        """'2 3,5' → those articles of found, in the order given, each once."""
+        picked = []
+        for tok in re.split(r"[\s,]+", nums.strip()):
+            n = int(tok)
+            if not 1 <= n <= len(found):
+                print(f"[?] no article {n} — the search found {len(found)}")
+            elif found[n - 1] not in picked:
+                picked.append(found[n - 1])
+        return picked
+
+    def _cmd_qhelp(self, user_input: str):
+        arg = user_input[2:].strip()
+        ctx = False
+        if arg == "ctx" or arg.endswith(" ctx"):
+            ctx, arg = True, arg[:-3].strip()
+        if not arg:
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /? <words> [ctx]   search the help of commands, flows, procs, agents, scripts, docs;\n"
+                  "                          then type the numbers to open: 2 3,5 (Enter: none)\n"
+                  "       /? <N ...> [ctx]   open articles of the last search again\n"
+                  "  ctx adds the opened articles to the context")
+            return
+        hs = _help_search()
+        if self._QHELP_NUMS_RE.match(arg):         # articles of the last search
+            last = getattr(self, "_qhelp_last", [])
+            shown = self._qhelp_pick(last, arg)
+            if not shown:
+                return
+        else:
+            bases = [BCODER_DIR, HOME_BCODER_DIR, INSTALL_BCODER_DIR]
+            sig = hs.signature(bases)
+            cached = getattr(self, "_qhelp_cache", None)
+            if not cached or cached[0] != sig:     # read once a session, again when a file comes or goes
+                cached = self._qhelp_cache = (sig, hs.collect(HELP_TEXT, bases))
+            arts = cached[1]
+            found = hs.search(arts, arg, top_k=10)
+            self._qhelp_last = found
+            if not found:
+                print(f"[?] nothing found for: {arg}  ({len(arts)} articles searched)")
+                return
+            print(f"[?] {len(found)} of {len(arts)} articles for: {arg}")
+            for i, a in enumerate(found, 1):
+                print(f"  {i:>2}. {_DIM}{a['kind']:<7}{_R} {a['title'][:90]}")
+            if getattr(self, "_script_auto", False) or self._in_agent:
+                shown = found[:self._QHELP_SHOW]   # no keyboard: the top ones
+            else:
+                try:
+                    nums = _input(f"  open (e.g. 2 3,5; Enter: none){' → context' if ctx else ''}: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    nums = ""
+                if not nums:
+                    return
+                if not self._QHELP_NUMS_RE.match(nums):
+                    print(f"[?] numbers only, e.g. 2 3,5 — got: {nums}")
+                    return
+                shown = self._qhelp_pick(found, nums)
+                if not shown:
+                    return
+        for a in shown:
+            self._qhelp_print(a, self._qhelp_last.index(a) + 1, full=True)
+        text = "\n\n".join(f"[{a['kind']}: {a['name']}]\n{a['text']}" for a in shown)
+        self._note_offered(text)
+        if ctx and not self._in_agent:
+            self.messages.append({"role": "user", "content": f"[help: /? {arg}]\n{text}"})
+            print(f"\n[?] {len(shown)} article(s) added to context (~{len(text) // 4} tok)")
+
+    def _qhelp_print(self, a: dict, n: int, full: bool = False):
+        lines = a["text"].splitlines()
+        cut = not full and len(lines) > self._QHELP_LINES
+        src = a["path"] if a["path"] == "HELP_TEXT" else os.path.relpath(a["path"]) \
+            if os.path.splitdrive(a["path"])[0] == os.path.splitdrive(os.getcwd())[0] else a["path"]
+        self._jev_out(f"\n{_LBLUE}── {n}. {a['kind']} {a['name']}{_R}  {_DIM}{src}{_R}")
+        for ln in lines[:self._QHELP_LINES] if cut else lines:
+            self._jev_out(ln)
+        if cut:
+            self._jev_out(f"{_DIM}… {len(lines) - self._QHELP_LINES} more line(s): /? {n}{_R}")
+
     def _cmd_map(self, user_input: str):
         parts = user_input.split(None, 2)
         sub   = parts[1] if len(parts) > 1 else ""
@@ -12643,13 +14236,13 @@ Config stored in ~/.1bcoder/translate.json
                     self._map_keyword_index()
                 self._map_keyword_extract(rtoks[1:])
             else:
-                print("usage:")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage:")
                 print("  /map keyword index                  — build .1bcoder/keyword.txt from map.txt")
                 print("  /map keyword extract <text> [-a|-f] — extract known keywords from text")
                 print("  /map keyword extract <file> [-a|-f] — extract known keywords from file")
                 print("  -a  alphabetical order   -f  frequency order (most common first)")
         else:
-            print("usage:")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage:")
             print("  /map index [path] [2|3]        — scan project, build .1bcoder/map.txt")
             print("  /map find                      — inject full map into context")
             print("  /map find term                 — filename contains term")
@@ -12757,7 +14350,7 @@ Config stored in ~/.1bcoder/translate.json
         show_origin = "-o" in args
         src_tokens  = [a for a in args if a not in ("-a", "-s", "-f", "-l", "-n", "-c", "-o")]
         if not src_tokens:
-            print("usage: /map keyword extract <text or file> [-a] [-s] [-f] [-l] [-n] [-c] [-o]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /map keyword extract <text or file> [-a] [-s] [-f] [-l] [-n] [-c] [-o]")
             return
         # load keyword vocab: word → count
         _csv.field_size_limit(10_000_000)  # lines field can be large for common words
@@ -12933,7 +14526,7 @@ Config stored in ~/.1bcoder/translate.json
             tokens = tokens[:di] + tokens[di + 2:]
 
         if not tokens:
-            print("usage: /map trace <identifier> [-d N] [-y]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /map trace <identifier> [-d N] [-y]")
             print("       /map trace <start> <end> [-y]   — find path between two points")
             return
 
@@ -13236,10 +14829,11 @@ Config stored in ~/.1bcoder/translate.json
                 super().flush()
 
         tee = _Tee(sys.stdout)
-        original_confirm = self._confirm
-        if auto_apply:
-            self._confirm = lambda _prompt, ctx_add="", **kw: (self._note_offered(ctx_add), True)[1]
-            self._auto_apply = True
+        # auto_apply is this command's default; the session mode (/yes, Shift+Tab / F2)
+        # wins — _confirm and _input read _APPROVAL, live
+        _APPROVAL.push(auto_apply)
+        was_auto_apply = self._auto_apply
+        self._auto_apply = _APPROVAL.auto()
 
         original_stdout = sys.stdout
         sys.stdout = tee
@@ -13249,9 +14843,8 @@ Config stored in ~/.1bcoder/translate.json
             pass
         finally:
             sys.stdout = original_stdout
-            if auto_apply:
-                self._confirm = original_confirm
-                self._auto_apply = False
+            _APPROVAL.pop()
+            self._auto_apply = was_auto_apply
 
         return tee.getvalue().strip() or "(no output)"
 
@@ -13347,7 +14940,7 @@ Config stored in ~/.1bcoder/translate.json
             self._aliases[name] = value
             _ok(f"[alias] {name} = {value}")
             return
-        print("usage: /alias [list] | /alias /name = expansion | /alias clear /name | /alias save /name")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /alias [list] | /alias /name = expansion | /alias clear /name | /alias save /name")
 
     # ── /ask ───────────────────────────────────────────────────────────────────
 
@@ -13381,12 +14974,151 @@ Config stored in ~/.1bcoder/translate.json
 
     # ── shared agent loop ──────────────────────────────────────────────────────
 
-    def _run_agent_loop(self, label, agent_msgs, max_turns, auto_exec, auto_apply,
-                        plan_steps=None, use_procs=False, plan_context="", on_done=""):
-        """Shared loop for /ask, /agent, and future custom agents."""
-        ACTION_RE   = re.compile(r'ACTION:\s*(/\S+(?:[ \t]+[^\n]+)?)', re.MULTILINE)
+    _STEP_TURNS = 4      # --done: turns a plan step may take before the loop moves on
+    _DONE_RE    = re.compile(r'^DONE:[ \t]*(.+)$', re.MULTILINE)       # capitals, line start only
+    _PREPLAN_RE = re.compile(r'^\s*\d+[.)]\s+(.+)$', re.MULTILINE)
+
+    def _agent_tool_allowed(self, cmd: str) -> bool:
+        """An agent file's `tools =` is enforced: a model's ACTION outside it is not
+        run (gemma ran /tree, not a codex tool, copying a hint). No list = any."""
+        names = getattr(self, "_agent_tool_names", None)
+        if not names:
+            return True
+        words = cmd.lstrip("/").split()
+        # a tool may be several words ("flow keep status", "flow glossary show"): it allows the
+        # actions that start with all of its words (two words at most were checked before, so a
+        # three-word tool was never allowed)
+        return bool(words) and any(words[:len(n.split())] == n.split() for n in names)
+
+    def _run_agent_loop(self, label, agent_msgs, max_turns, auto_exec, auto_apply, *args, **kw):
+        """The agent loop inside the session's approval mode: auto_exec is this agent's
+        default, /yes and Shift+Tab / F2 (while it works) switch it, live (_APPROVAL)."""
+        _APPROVAL.push(auto_exec)
+        try:
+            return self._agent_loop_body(label, agent_msgs, max_turns, auto_exec, auto_apply,
+                                         *args, **kw)
+        finally:
+            _APPROVAL.pop()
+
+    def _agent_loop_body(self, label, agent_msgs, max_turns, auto_exec, auto_apply,
+                         plan_steps=None, use_procs=False, plan_context="", on_done="",
+                         preplan=False, done_mode=False, soft=False):
+        """Shared loop for /ask, /agent, and future custom agents.
+        preplan:   turn 1 writes a numbered pre-plan first (its ACTIONs run); its items
+                   become the first plan steps, the given plan follows. Implies done_mode.
+        done_mode: a plan step stays until the reply has a line "DONE: <conclusion>"
+                   (at most _STEP_TURNS turns); the conclusions go into the summary.
+                   A DONE in a reply that also has an ACTION does not count: it is written
+                   before the result is seen; nor does one when no ACTION ran since the last
+                   DONE — with soft it is taken, marked [no evidence]."""
+        # a command only where ACTION: starts the line (indent allowed), as the action-required
+        # gate reads it — no "1. ACTION:", "- ACTION:", `ACTION:`. qwen3.5:2b quoted "via an
+        # `ACTION: /save_code calc.py` command via the tool interface…" mid-sentence and every
+        # word became a file; a pre-plan "1. ACTION: /x" ran on turn 1 and again as its step
+        ACTION_RE   = re.compile(r'^[ \t]*(?i:ACTION):[ \t]*(/\S+(?:[ \t]+[^\n]+)?)', re.MULTILINE)
         plan_steps  = list(plan_steps) if plan_steps else []
         total_plan  = len(plan_steps)
+        done_mode   = done_mode or preplan
+        cur_step    = None          # done_mode: (number, text) of the step in work
+        step_used   = 0             # done_mode: turns spent on cur_step
+        step_log: list = []         # done_mode: (number, step, conclusion)
+        self._agent_step_log = step_log     # a flow reads the conclusions after the loop (deepagent_planning)
+        done_early  = False         # done_mode: the last reply had DONE next to an ACTION
+        looked      = False         # done_mode: an ACTION ran since the last DONE (a DONE needs one)
+        done_unseen = False         # done_mode: the last reply had DONE without any look
+        rounds: list = []           # done_mode: ([c]ontinue request, [its DONE conclusions]) per round
+        if preplan:
+            given = ("\nThe plan you will follow after it:\n"
+                     + "\n".join(f"{i}. {s}" for i, s in enumerate(plan_steps, 1))) if plan_steps else ""
+            agent_msgs.append({"role": "user", "content":
+                "[pre-plan] Before you start, write a numbered list (3-5 items) of what you need "
+                "to find out or do for this task — one line each." + given +
+                "\nThen start on item 1 with an ACTION line, e.g. ACTION: /tree"})
+
+        def _steps_text() -> str:
+            """The step conclusions, then each [c]ontinue request with the DONEs that followed it."""
+            out = [f"{n}. {s} — {c}" for n, s, c in step_log]
+            for ask, done in rounds:
+                out.append(f"Continue: {ask}")
+                out += [f"  - {c}" for c in done] or ["  (no DONE)"]
+            return "\n".join(out)
+
+        def _result(last_text: str) -> str:
+            """What [s]ummary carries: the step conclusions, then the final reply."""
+            if not step_log and not rounds:
+                return last_text
+            return f"Steps:\n{_steps_text()}\n\n{last_text}"
+
+        def _steps_msg() -> list:
+            """[a]ll: the step conclusions after the conversation, as one message."""
+            if not step_log and not rounds:
+                return []
+            return [{"role": "user", "content": f"[{label} steps]\n{_steps_text()}"}]
+
+        def _show_steps():
+            if step_log or rounds:
+                print(f"{_CYAN}{_BOLD}[{label}] steps:{_R}")
+                for n, s, c in step_log:                   # the conclusion bright: it is the result
+                    self._jev_out(f"  {n}. {s}\n     {_BOLD}→ {c}{_R}")
+                for ask, done in rounds:
+                    self._jev_out(f"  {_CYAN}continue:{_R} {ask}")
+                    for c in done:
+                        self._jev_out(f"     {_BOLD}→ {c}{_R}")
+                    if not done:
+                        self._jev_out(f"     {_DIM}(no DONE){_R}")
+
+        def _continue():
+            """[c]: the person's request goes to the agent and opens a round for the DONEs after it."""
+            nonlocal looked
+            note = self._agent_feedback(label, agent_msgs)
+            if done_mode:
+                rounds.append((note or "Continue the task.", []))
+                looked = False              # a new request: what was looked at before does not answer it
+
+        def _edit_plan(current=None) -> bool:
+            """The person edits the steps still to do (current first). True when a new plan
+            was saved: it replaces them, the next turn starts on its first step."""
+            nonlocal plan_steps, cur_step, total_plan
+            if getattr(self, "_script_auto", False):
+                return False
+            todo = ([current] if current else []) + plan_steps
+            new = self._plan_editor(label, step_log, todo)
+            if new is None:
+                print(f"{_DIM}[{label}] plan kept{_R}")
+                return False
+            passed = len(step_log) if done_mode else total_plan - len(todo)
+            plan_steps, cur_step, total_plan = new, None, passed + len(new)
+            print(f"{_DIM}[{label}] plan: {len(new)} step(s) to do{_R}")
+            return True
+
+        def _agree_plan():
+            """After the pre-plan: the plan as text and one key — 1 / Enter go on, 2 edit it,
+            3 no plan (the agent works without steps). Ctrl+C keeps it."""
+            nonlocal plan_steps, total_plan
+            if getattr(self, "_script_auto", False):
+                return
+            print(f"{_CYAN}{_BOLD}[{label}] plan:{_R}")
+            for i, s in enumerate(plan_steps, 1):
+                self._jev_out(f"  {i}. {s}")
+            if not plan_steps:
+                print(f"  {_DIM}(no steps){_R}")
+            try:
+                ans = _input("  [1] go on   [2] edit   [3] no plan: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                ans = "1"
+            if ans == "2":
+                _edit_plan()
+            elif ans == "3":
+                plan_steps, total_plan = [], 0
+                print(f"{_DIM}[{label}] no plan — the agent goes on without steps{_R}")
+
+        def _ask_end() -> str:
+            """The choice at a stop; [p]lan opens the editor and goes on only with a saved plan."""
+            while True:
+                ans = self._agent_result_choice(can_continue=True)
+                if ans != "p" or _edit_plan(cur_step[1] if cur_step else None):
+                    return ans
         retry_cap   = int(self.params.get("retry_cap", 0))  # 0 = disabled
         autoexit    = str(self.params.get("autoexit", "")).lower() in ("true", "1", "yes")
         consec_fails = 0  # consecutive gate-failure turns; reset on any passing turn
@@ -13397,21 +15129,72 @@ Config stored in ~/.1bcoder/translate.json
         self._in_agent   = True
         self._agent_msgs = agent_msgs          # expose to /tempctx
         import itertools as _itertools
-        _turn_iter = _itertools.count(1) if max_turns == -1 else range(1, max_turns + 1)
-        _turns_label = "∞" if max_turns == -1 else str(max_turns)
+        # counted by hand, not range(): [c]ontinue at the end gives the loop more turns
+        base_turns = max_turns
         try:
-            for turn in _turn_iter:
+            for turn in _itertools.count(1):
+                if max_turns != -1 and turn > max_turns:
+                    # the same choice as at the other stops: the search so far is not lost,
+                    # and [c]ontinue gives the loop a fresh budget of turns
+                    print(f"\n[{label}] reached max_turns ({max_turns}), stopping")
+                    _show_steps()
+                    ans = _ask_end()
+                    if ans in ("c", "p"):
+                        if ans == "c":
+                            _continue()
+                        max_turns = turn - 1 + base_turns
+                    else:
+                        if ans == "a":
+                            self.messages.extend(agent_msgs[msgs_offset:] + _steps_msg())
+                            _ok(f"[{label}] {len(agent_msgs) - msgs_offset} message(s) added to context")
+                        elif ans == "s":
+                            last = next((m for m in reversed(agent_msgs) if m["role"] == "assistant"), None)
+                            if last:
+                                self.messages.append({"role": "user", "content": f"[{label} result]\n{_result(last['content'])}"})
+                                _ok(f"[{label}] last reply added to context")
+                        else:
+                            print(f"[{label}] nothing added to context")
+                        break
+                _turns_label = "∞" if max_turns == -1 else str(max_turns)
                 est_tokens = sum(len(m["content"]) for m in agent_msgs) // 4
                 ctx_pct    = est_tokens * 100 // self.num_ctx
+                watch_tokens = len(self._watch_block()) // 4   # sent with the request, not stored
                 print(f"\n{_CYAN}{_BOLD}[{label}] ── turn {turn}/{_turns_label}{_R}{_DIM} " +
-                      "─" * 20 + f"  ctx {est_tokens}/{self.num_ctx} ({ctx_pct}%)" + _R)
+                      "─" * 20 + f"  ctx {est_tokens}{f'+{watch_tokens}' if watch_tokens else ''}"
+                      f"/{self.num_ctx} ({ctx_pct}%)" + _R)
                 if est_tokens >= int(self.num_ctx * 0.85):
                     _warn(f"[{label}] context {ctx_pct}% full — stopping to avoid overflow")
                     break
 
                 step = None
                 step_num = None
-                if plan_steps:
+                if done_mode and not (preplan and turn == 1):
+                    if cur_step and step_used >= self._STEP_TURNS:
+                        _warn(f"[{label}] step {cur_step[0]} not done in {self._STEP_TURNS} turns — moving on")
+                        step_log.append((cur_step[0], cur_step[1], f"[not finished in {self._STEP_TURNS} turns]"))
+                        cur_step = None
+                        looked = False
+                    if cur_step is None and plan_steps:
+                        cur_step  = (total_plan - len(plan_steps) + 1, plan_steps.pop(0))
+                        step_used = 0
+                        hint = (f"[plan step {cur_step[0]}/{total_plan}: {cur_step[1]}]\n"
+                                f"Work on this step with ACTION. When it is done, write a line: "
+                                f"DONE: <what you found or did>")
+                        agent_msgs.append({"role": "user", "content": hint})
+                        print(f"{_DIM}  [plan step {cur_step[0]}/{total_plan}: {cur_step[1]}]{_R}")
+                    elif cur_step:
+                        early = (" Your DONE was not taken: it came in the same reply as an ACTION, "
+                                 "before its result. Read the result above first.") if done_early else ""
+                        if done_unseen:
+                            early += (" Your DONE was not taken: you have not looked at anything for this "
+                                      "step yet. Use ACTION first, then write DONE from what you found.")
+                        done_early = done_unseen = False
+                        agent_msgs.append({"role": "user", "content":
+                            f"[still plan step {cur_step[0]}/{total_plan}: {cur_step[1]} — continue with "
+                            f"ACTION, or write DONE: <conclusion> if it is done.{early}]"})
+                    if cur_step:
+                        step_used += 1
+                elif plan_steps and not done_mode:
                     step     = plan_steps.pop(0)
                     step_num = total_plan - len(plan_steps)
                     hint     = f"[plan step {step_num}/{total_plan}: {step}]"
@@ -13455,14 +15238,27 @@ Config stored in ~/.1bcoder/translate.json
                                 print(f"{_DIM}  [before] {ctx_text[:80]}{'...' if len(ctx_text) > 80 else ''}{_R}")
 
                 self._sep("AI")
-                reply = self._stream_chat(agent_msgs)
+                reply = self._stream_chat(self._with_watched(agent_msgs))
                 if reply is None:   # keyboard interrupt sentinel
                     try:
-                        choice = _input("  Response interrupted. Retry current turn? [Y/n/q]: ").strip().lower()
+                        choice = _input("  Response interrupted. Retry current turn? [Y/n/q] or [p]lan: ").strip().lower()
                     except (EOFError, KeyboardInterrupt):
                         choice = "q"
                     if choice == "q":
                         break
+                    if choice == "p":       # edit the steps still to do, then this turn again
+                        last_msg = agent_msgs[-1]["content"] if agent_msgs and agent_msgs[-1]["role"] == "user" else ""
+                        if done_mode:
+                            if last_msg.startswith(("[plan step", "[still plan step")):
+                                agent_msgs.pop()    # this turn's step note: the next turn writes its own
+                            if not _edit_plan(cur_step[1] if cur_step else None) and cur_step:
+                                agent_msgs.append({"role": "user", "content": f"[plan step {cur_step[0]}/{total_plan}: {cur_step[1]}]"})
+                        else:
+                            if step is not None and last_msg.startswith("[plan step"):
+                                agent_msgs.pop()
+                            if not _edit_plan(step) and step is not None:
+                                plan_steps.insert(0, step)
+                        continue
                     try:
                         note = _input("  Add comment if needed: ").strip()
                     except (EOFError, KeyboardInterrupt):
@@ -13482,15 +15278,45 @@ Config stored in ~/.1bcoder/translate.json
                     reply = ""
                 print()
                 if not reply:
-                    if plan_steps:
+                    if plan_steps or cur_step:
                         agent_msgs.append({"role": "user", "content": "[no response — continuing to next plan step]"})
                         continue
                     print(f"[{label}] empty reply, stopping")
+                    break
+                # the same reply as the last turn, word for word: the model is looping (granite wrote
+                # "/save_code calc.py ... task is done" 20 turns running) — treated like an empty reply
+                prev = next((m["content"] for m in reversed(agent_msgs) if m.get("role") == "assistant"), None)
+                if isinstance(prev, str) and reply.strip() == prev.strip():
+                    if plan_steps or cur_step:
+                        agent_msgs.append({"role": "user", "content": "[same reply as before — continuing to next plan step]"})
+                        continue
+                    print(f"[{label}] the same reply as the last turn, stopping")
                     break
 
                 self.last_reply = reply
                 self._last_output = reply
                 agent_msgs.append({"role": "assistant", "content": reply})
+
+                # the pre-plan turn is read before the gates: a gate such as action-required would
+                # reject a reply that is only the plan, and the retry is no longer turn 1 — the
+                # plan would be lost. With a list found the gates skip this turn.
+                skip_gates = False
+                if preplan and turn == 1:
+                    # numbered lines; an item that is itself a command ("1. ACTION: /search_code x")
+                    # becomes that command as the step — its ACTION runs this turn as well
+                    items = [re.split(r"(?i:ACTION):", s, maxsplit=1)[-1].strip() for s in self._PREPLAN_RE.findall(reply)]
+                    items = [s for s in items if s][:7]
+                    if items:
+                        skip_gates = True
+                        plan_steps = items + plan_steps
+                        total_plan = len(plan_steps)
+                        print(f"{_DIM}[{label}] pre-plan ({len(items)}) + given plan "
+                              f"({total_plan - len(items)}) = {total_plan} step(s){_R}")
+                    else:
+                        _warn(f"[{label}] no numbered pre-plan in the reply — going on without one")
+                    _agree_plan()          # the person agrees the plan; this turn's ACTION runs after it
+                    if max_turns != -1 and max_turns < turn + total_plan:
+                        max_turns = turn + total_plan
 
                 proc_actions: list[str] = []
                 proc_failures: list[str] = []
@@ -13504,7 +15330,7 @@ Config stored in ~/.1bcoder/translate.json
                                     proc_failures.append(_line[5:].strip())
 
                 # gate procs — PASS/FAIL validators, chained: stop on first FAIL
-                if use_procs and self._proc_gates:
+                if use_procs and self._proc_gates and not skip_gates:
                     for _gp in self._proc_gates:
                         gp_out = self._run_proc(_gp, auto=True)
                         if gp_out:
@@ -13524,7 +15350,10 @@ Config stored in ~/.1bcoder/translate.json
                             break
                         feedback = ("[reminder: your last reply was rejected — you must either issue a command or declare done]\n"
                                     + "\n".join(f"- {f}" for f in failures)
-                                    + "\nWrite ACTION: /command to continue working, or write 'task is done' to finish.")
+                                    # no fixed example command: the gate's own lines show one from the
+                                    # agent's tools; "ACTION: /tree" here contradicted them (the writer
+                                    # agent has no /tree — lfm2.5:8b spent a turn on the contradiction)
+                                    + "\nDo what the lines above say, or write 'task is done' to finish.")
                         print(f"{_DIM}[{label}] gates: {len(failures)} failure(s) — retrying ({consec_fails}/{retry_cap if retry_cap else '?'}){_R}")
                         # restore current plan step so agent retries it
                         if step is not None:
@@ -13538,11 +15367,40 @@ Config stored in ~/.1bcoder/translate.json
                         continue  # force next turn regardless of actions
 
                 consec_fails  = 0  # gates passed — reset consecutive failure counter
+                if done_mode and cur_step:
+                    m_done = self._DONE_RE.search(reply)
+                    if m_done and ACTION_RE.search(reply):
+                        # DONE written next to an ACTION is a guess made before the result came
+                        # (granite: "ACTION: /find README" + "DONE: no README") — the step stays
+                        done_early = True
+                        print(f"{_DIM}[{label}] DONE next to an ACTION — ignored, step {cur_step[0]} stays{_R}")
+                    elif m_done and not looked and not soft:
+                        # no command ran for this step: the conclusion is not from the code
+                        # (gemma3:1b: five DONEs, not one ACTION) — the step stays
+                        done_unseen = True
+                        print(f"{_DIM}[{label}] DONE without any ACTION in this step — not taken, step {cur_step[0]} stays{_R}")
+                    elif m_done:
+                        mark = "" if looked else "[no evidence] "     # --soft: taken, but said so
+                        looked = False
+                        step_log.append((cur_step[0], cur_step[1], mark + m_done.group(1).strip()))
+                        print(f"{_DIM}[{label}] step {cur_step[0]}/{total_plan} done{_R}")
+                        cur_step = None
+                elif done_mode and rounds and not ACTION_RE.search(reply):
+                    # after [c]ontinue there is no plan step: every DONE goes under the request
+                    found = [c.strip() for c in self._DONE_RE.findall(reply)]
+                    if found and not looked and not soft:
+                        print(f"{_DIM}[{label}] DONE without any ACTION since the request — not noted{_R}")
+                    elif found:
+                        rounds[-1][1].extend(c if looked else "[no evidence] " + c for c in found)
+                        print(f"{_DIM}[{label}] {len(found)} DONE noted under: {rounds[-1][0][:60]}{_R}")
                 model_actions = ACTION_RE.findall(reply)
                 actions       = model_actions + proc_actions
                 if not actions:
-                    if plan_steps:
-                        print(f"{_DIM}[{label}] no ACTION — {len(plan_steps)} plan step(s) remaining, continuing{_R}")
+                    if plan_steps or cur_step:
+                        print(f"{_DIM}[{label}] no ACTION — {len(plan_steps) + bool(cur_step)} plan step(s) remaining, continuing{_R}")
+                        continue
+                    if preplan and turn == 1:                       # never end on the pre-plan turn
+                        agent_msgs.append({"role": "user", "content": "Now start working with an ACTION line, e.g. ACTION: /tree"})
                         continue
                     # before declaring done — run postaction gates to verify
                     if use_procs and self._proc_gates_post:
@@ -13576,14 +15434,21 @@ Config stored in ~/.1bcoder/translate.json
                     print(f"{_DIM}[{label}] no ACTION and no plan steps remaining — done{_R}")
                     if on_done:
                         self._route(on_done)
-                    ans = self._agent_result_choice()
+                    _show_steps()
+                    ans = _ask_end()
+                    if ans in ("c", "p"):
+                        if ans == "c":
+                            _continue()
+                        if max_turns != -1:
+                            max_turns = turn + base_turns   # a fresh budget of turns
+                        continue
                     if ans == "a":
-                        self.messages.extend(agent_msgs[msgs_offset:])
+                        self.messages.extend(agent_msgs[msgs_offset:] + _steps_msg())
                         _ok(f"[{label}] {len(agent_msgs) - msgs_offset} message(s) added to context")
                     elif ans == "s":
                         last = next((m for m in reversed(agent_msgs) if m["role"] == "assistant"), None)
                         if last:
-                            self.messages.append({"role": "user", "content": f"[{label} result]\n{last['content']}"})
+                            self.messages.append({"role": "user", "content": f"[{label} result]\n{_result(last['content'])}"})
                             _ok(f"[{label}] last reply added to context")
                     else:
                         print(f"[{label}] nothing added to context")
@@ -13595,14 +15460,21 @@ Config stored in ~/.1bcoder/translate.json
                         self._route(_pa, auto=True)
                     if on_done:
                         self._route(on_done)
-                    ans = self._agent_result_choice()
+                    _show_steps()
+                    ans = _ask_end()
+                    if ans in ("c", "p"):
+                        if ans == "c":
+                            _continue()
+                        if max_turns != -1:
+                            max_turns = turn + base_turns
+                        continue
                     if ans == "a":
-                        self.messages.extend(agent_msgs[msgs_offset:])
+                        self.messages.extend(agent_msgs[msgs_offset:] + _steps_msg())
                         _ok(f"[{label}] {len(agent_msgs) - msgs_offset} message(s) added to context")
                     elif ans == "s":
                         last = next((m for m in reversed(agent_msgs) if m["role"] == "assistant"), None)
                         if last:
-                            self.messages.append({"role": "user", "content": f"[{label} result]\n{last['content']}"})
+                            self.messages.append({"role": "user", "content": f"[{label} result]\n{_result(last['content'])}"})
                             _ok(f"[{label}] last reply added to context")
                     else:
                         print(f"[{label}] nothing added to context")
@@ -13613,6 +15485,12 @@ Config stored in ~/.1bcoder/translate.json
                 for cmd in actions:
                     cmd = cmd.strip()
                     print(f"\n{_YELL}[{label}] action:{_R} {cmd}")
+                    if not self._agent_tool_allowed(cmd):
+                        names = ", ".join(self._agent_tool_names)
+                        note = f"{cmd.split()[0]} is not one of your tools. Your tools: {names}"
+                        print(f"{_RED}[{label}] {note}{_R}")
+                        tool_results.append(f"[tool result: {cmd}]\n{note}")
+                        continue
                     if cmd.rstrip().endswith("code") and self.last_reply:
                         preview = _extract_code_block(self.last_reply)
                         if preview:
@@ -13620,7 +15498,7 @@ Config stored in ~/.1bcoder/translate.json
                             for ln in preview.splitlines():
                                 print(f"{_DIM}  │{_R} {ln}")
                             print(f"{_DIM}  └───────────────────────────────────────{_R}")
-                    if not auto_exec:
+                    if not _APPROVAL.auto(auto_exec):      # the session mode wins, live
                         action, val = self._agent_confirm(cmd)
                         if action == 'quit':
                             print(f"[{label}] stopped by user")
@@ -13637,6 +15515,8 @@ Config stored in ~/.1bcoder/translate.json
                     self._sep("tool")
                     cmd = self._expand_alias(cmd)
                     result = self._agent_exec(cmd, auto_apply)
+                    self._watch_changed(cmd)
+                    looked = True
                     result = self._truncate_ask_result(cmd, result)
                     print()
                     tool_results.append(f"[tool result: {cmd}]\n{result}")
@@ -13653,8 +15533,8 @@ Config stored in ~/.1bcoder/translate.json
                 # not a blanket skip of the whole gates_post list: a proc like `ladder` (evidence
                 # tracking) is the OPPOSITE case -- it specifically NEEDS to see read results to
                 # do its job, so it must still run on read-only turns.
-                _READ_ONLY_VERBS = {"/read", "/readln", "/tree", "/find", "/grep", "/ls", "/view", "/diff", "/map", "/mkdir",
-                                    "/note"}
+                _READ_ONLY_VERBS = {"/read", "/readln", "/smartread", "/tree", "/find", "/grep", "/ls", "/view", "/diff", "/map", "/mkdir",
+                                    "/note", "/tail", "/drain", "/keep_status", "/keep_list"}
                 _action_verbs = {c.strip().split()[0] for c in actions if c.strip()}
                 _all_read_only = bool(_action_verbs) and _action_verbs <= _READ_ONLY_VERBS
                 _SKIP_ON_READ_ONLY = {"autocheck"}
@@ -13692,14 +15572,24 @@ Config stored in ~/.1bcoder/translate.json
                         print(f"[{label}] autoexit — task verified complete")
                         if on_done:
                             self._route(on_done)
-                        ans = self._agent_result_choice()
+                        _show_steps()
+                        ans = _ask_end()
+                        if ans in ("c", "p"):
+                            # the tool results of this turn go first, then the feedback
+                            if tool_results:
+                                agent_msgs.append({"role": "user", "content": "\n\n".join(tool_results)})
+                            if ans == "c":
+                                _continue()
+                            if max_turns != -1:
+                                max_turns = turn + base_turns
+                            continue
                         if ans == "a":
-                            self.messages.extend(agent_msgs[msgs_offset:])
+                            self.messages.extend(agent_msgs[msgs_offset:] + _steps_msg())
                             _ok(f"[{label}] {len(agent_msgs) - msgs_offset} message(s) added to context")
                         elif ans == "s":
                             last = next((m for m in reversed(agent_msgs) if m["role"] == "assistant"), None)
                             if last:
-                                self.messages.append({"role": "user", "content": f"[{label} result]\n{last['content']}"})
+                                self.messages.append({"role": "user", "content": f"[{label} result]\n{_result(last['content'])}"})
                                 _ok(f"[{label}] last reply added to context")
                         else:
                             print(f"[{label}] nothing added to context")
@@ -13716,9 +15606,6 @@ Config stored in ~/.1bcoder/translate.json
                 if est_tokens >= int(agent_limit * 0.85) and not ctx_cleared:
                     _warn(f"[{label}] context {ctx_pct}% full after tool results — stopping")
                     break
-
-            else:
-                print(f"\n[{label}] reached max_turns ({max_turns}), stopping")
         finally:
             self._in_agent    = False
             self._agent_msgs  = []
@@ -13761,6 +15648,10 @@ Config stored in ~/.1bcoder/translate.json
             "vars":        {},     # session vars set for duration of agent run; {{task}} = task string
             "on_done":     "",     # slash command executed once on natural loop termination
             "params":      {},     # model params overrides for duration of agent run (num_predict, temperature…)
+            "preplan":     False,  # turn 1 writes a numbered pre-plan, its items go first (implies done)
+            "done":        False,  # a plan step stays until the reply says DONE: <conclusion>
+            "soft":        False,  # a DONE without any ACTION is taken, marked [no evidence]
+            "watch":       False,  # files the agent reads or changes are watched (/watch)
         }
         tools, aliases, procs, before, gates, gates_post, hooks, examples = [], {}, [], [], [], [], [], []
         notes = []
@@ -13844,6 +15735,8 @@ Config stored in ~/.1bcoder/translate.json
                 cfg["params"]["autoexit"] = val.lower() in ("true", "1", "yes")
             elif key == "on_done":
                 cfg["on_done"] = val
+            elif key in ("preplan", "done", "soft", "watch"):
+                cfg[key] = val.lower() in ("true", "1", "yes")
             elif key == "tools":
                 in_tools = True
                 tools_declared = True
@@ -13908,6 +15801,33 @@ Config stored in ~/.1bcoder/translate.json
             break
         return task, max_turns, auto_exec, auto_apply
 
+    _STEP_FLAGS_RE = re.compile(r'(?:^|\s)--(preplan|done|soft)(?=\s|$)')
+
+    def _strip_step_flags(self, task: str):
+        """--preplan / --done / --soft anywhere in the task → (task, preplan, done, soft)."""
+        found = set(self._STEP_FLAGS_RE.findall(task))
+        if found:                                  # a multi-line task keeps its line breaks
+            task = re.sub(r'[ \t]{2,}', ' ', self._STEP_FLAGS_RE.sub(' ', task)).strip()
+        return task, "preplan" in found, "done" in found, "soft" in found
+
+    _WATCH_FLAG_RE = re.compile(r'(?:^|\s)--watch(?=\s|$)')
+
+    def _strip_watch_flag(self, task: str):
+        """--watch anywhere in the task → (task, True)."""
+        if not self._WATCH_FLAG_RE.search(task):
+            return task, False
+        return re.sub(r'[ \t]{2,}', ' ', self._WATCH_FLAG_RE.sub(' ', task)).strip(), True
+
+    def _run_agent_watched(self, watch: bool, run):
+        """Run an agent loop with --watch on (a fresh list of its own) or off; the
+        agent's own watched files end with it, the person's /watch files stay."""
+        saved = getattr(self, "_agent_watch", None)
+        self._agent_watch = [] if watch else None
+        try:
+            run()
+        finally:
+            self._agent_watch = saved
+
     def _make_chunk_steps(self, filepath: str, n_arg: str, theme: str) -> list[str]:
         """Pre-compute plan steps for chunked file scanning.
 
@@ -13953,6 +15873,10 @@ Config stored in ~/.1bcoder/translate.json
         """Load agent def from path and run it."""
         cfg  = self._load_agent_def(path)
         task, max_turns, auto_exec, auto_apply = self._parse_agent_flags(task, cfg)
+        task, preplan, done_mode, soft = self._strip_step_flags(task)
+        preplan, done_mode, soft = preplan or cfg["preplan"], done_mode or cfg["done"], soft or cfg["soft"]
+        task, watch = self._strip_watch_flag(task)
+        watch = watch or cfg["watch"]
 
         # also parse plan steps (inline list or file)
         plan_steps = []
@@ -14000,7 +15924,9 @@ Config stored in ~/.1bcoder/translate.json
         desc = f"  {cfg['description']}" if cfg["description"] else ""
         print(f"[{name}]{desc}")
         print(f"[{name}] tools: {', '.join(tools)}")
-        print(f"[{name}] max_turns: {max_turns}  auto_exec: {auto_exec}")
+        print(f"[{name}] max_turns: {max_turns}  auto_exec: {auto_exec}"
+              + ("  preplan" if preplan else "") + ("  done" if done_mode or preplan else "")
+              + ("  soft" if soft else "") + ("  watch" if watch else ""))
         if plan_steps:
             print(f"[{name}] plan ({len(plan_steps)} steps): {', '.join(plan_steps)}")
         print(f"[{name}] task: {task}\n")
@@ -14058,12 +15984,17 @@ Config stored in ~/.1bcoder/translate.json
                 self._hooks[f"{timing}_{cmd_h}"] = script_h
         on_done = _apply_params(cfg["on_done"], self._vars) if self._vars else cfg["on_done"]
         self._current_task = task
+        saved_tool_names = getattr(self, "_agent_tool_names", None)
+        self._agent_tool_names = list(tools)    # an agent file's tools are what it may run
         try:
-            self._run_agent_loop(name, agent_msgs, max_turns, auto_exec, auto_apply,
-                                 plan_steps=plan_steps, plan_context=plan_context,
-                                 on_done=on_done, use_procs=True)
+            self._run_agent_watched(watch, lambda: self._run_agent_loop(
+                name, agent_msgs, max_turns, auto_exec, auto_apply,
+                plan_steps=plan_steps, plan_context=plan_context,
+                on_done=on_done, use_procs=True,
+                preplan=preplan, done_mode=done_mode, soft=soft))
         finally:
             self._current_task = ""
+            self._agent_tool_names = saved_tool_names
             self._vars        = saved_vars
             self._aliases     = saved_aliases
             self._proc_active      = saved_procs
@@ -14080,12 +16011,14 @@ Config stored in ~/.1bcoder/translate.json
         """Read-only research agent for 4B models. Explores with tree/find/map, no file edits."""
         task = user_input[4:].strip()
         if not task:
-            print("usage: /ask <question>")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /ask <question>")
             print("  Explores the project using read-only navigation tools.")
             print("  Best with 4B models: nemotron, qwen3:4b, ministral3:3b")
             return
 
         max_turns = 15
+        task, preplan, done_mode, soft = self._strip_step_flags(task)
+        task, watch = self._strip_watch_flag(task)
         while True:
             m = re.match(r'^-t\s+(\d+)\s*(.*)', task, re.DOTALL)
             if m:
@@ -14102,15 +16035,16 @@ Config stored in ~/.1bcoder/translate.json
         agent_msgs = [system_msg] + list(self.messages) + [{"role": "user", "content": task}]
         self._current_task = task
         try:
-            self._run_agent_loop("ask", agent_msgs, max_turns,
-                                 auto_exec=True, auto_apply=True)
+            self._run_agent_watched(watch, lambda: self._run_agent_loop(
+                "ask", agent_msgs, max_turns, auto_exec=True, auto_apply=True,
+                preplan=preplan, done_mode=done_mode, soft=soft))
         finally:
             self._current_task = ""
 
     def _cmd_agent(self, user_input: str):
         task = user_input[6:].strip()
         if not task:
-            print("usage: /agent [-t N] [-y] <task> | /agent <name> [-t N] [-y] <task>")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /agent [-t N] [-y] <task> | /agent <name> [-t N] [-y] <task>")
             print("  configure: .1bcoder/agent.txt  |  .1bcoder/agents/<name>.txt")
             print("  /agent list  — show all available named agents")
             return
@@ -14150,7 +16084,7 @@ Config stored in ~/.1bcoder/translate.json
         if task.startswith("help"):
             name_arg = task[4:].strip()
             if not name_arg:
-                print("usage: /agent help <name>")
+                print("NOT DONE - WRONG COMMAND FORMAT\nusage: /agent help <name>")
                 return
             path = self._find_agent_def(name_arg)
             if not path:
@@ -14201,7 +16135,7 @@ Config stored in ~/.1bcoder/translate.json
         # check if first non-flag word is a named agent
         probe = task
         for _ in range(5):   # skip leading flags
-            m = re.match(r'^(-y|-t\s+\d+)\s*(.*)', probe, re.DOTALL)
+            m = re.match(r'^(-y|-t\s+\d+|--preplan|--done|--soft|--watch)\s*(.*)', probe, re.DOTALL)
             if m:
                 probe = m.group(2)
             else:
@@ -14225,7 +16159,9 @@ Config stored in ~/.1bcoder/translate.json
         if advanced:
             task = task[7:].strip()
 
-        # parse flags: -t N, -y  (flags may appear anywhere in the string)
+        # parse flags: -t N, -y, --preplan, --done, --watch  (flags may appear anywhere in the string)
+        task, preplan, done_mode, soft = self._strip_step_flags(task)
+        task, watch = self._strip_watch_flag(task)
         auto_exec = False
         if re.search(r'(?:^|\s)-y(?:\s|$)', task):
             auto_exec = True
@@ -14302,8 +16238,10 @@ Config stored in ~/.1bcoder/translate.json
         agent_msgs = [system_msg] + list(self.messages) + [{"role": "user", "content": task}]
         self._current_task = task
         try:
-            self._run_agent_loop("agent", agent_msgs, max_turns, auto_exec, auto_apply,
-                                 plan_steps=plan_steps, use_procs=True, plan_context=plan_context)
+            self._run_agent_watched(watch, lambda: self._run_agent_loop(
+                "agent", agent_msgs, max_turns, auto_exec, auto_apply,
+                plan_steps=plan_steps, use_procs=True, plan_context=plan_context,
+                preplan=preplan, done_mode=done_mode, soft=soft))
         finally:
             self._current_task = ""
 

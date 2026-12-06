@@ -1,0 +1,36 @@
+# structure — deepagent_skeleton structure: may the skeleton start in this folder?
+# Placeholders: {lang} {task} {listing}. Copy to .1bcoder/deepagent_tdd/ (project) or
+# ~/.1bcoder/deepagent_tdd/ (home) to change it; the first one found wins.
+# Add a line about a platform the model gets wrong; never a table of languages in code.
+Platform / language: {lang}
+What will be built: {task}
+
+Folder listing (2 levels, dot folders left out):
+{listing}
+
+Many kinds of project cannot compile or run a single test until a project
+skeleton exists that the platform's own generator or IDE makes: a build file,
+a manifest, source sets, a wrapper script, a package layout. Writing source
+files by hand into an empty folder does not produce such a project.
+Typical examples (examples only, decide for THIS project):
+- Spring Boot, Quarkus, Micronaut, Gradle or Maven projects, Android apps,
+  Xcode / Swift package projects, .NET solutions -> need a structure, made by
+  start.spring.io, `quarkus create app`, the Android Studio wizard, Xcode,
+  `swift package init`, `dotnet new`, ...
+- a plain Python or JavaScript project of scripts -> a folder is enough
+  (pytest / node --test run without a generator).
+
+Decide for {lang} and this task, and for the folder as it is now.
+Answer EXACTLY in this form, nothing before it:
+
+NEEDS_STRUCTURE: yes | no
+MARKERS: <comma-separated file globs that exist only once the structure exists, relative to the folder; "none" if nothing is needed>
+SOURCE_DIR: <where the main source files go, relative to the folder>
+EXTENSIONS: <comma-separated extensions of {lang} source and test files, e.g. .py or .kt, .kts>
+TEST_DIR: <where the test files go, relative to the folder>
+TEST_LIBS: <comma-separated test libraries the build must declare, or "none">
+COMPILE_CMD: <command compiling the whole module without running tests, or "none">
+TEST_CMD: <command running ONE test file or class, {test} = its path or {test_class} = its class name>
+STUB: <the one statement that is the whole body of a not-yet-implemented function in {lang}, and that contains the exact text TDD_STUB_NOT_IMPLEMENTED>
+HOW:
+1. <step a person follows to create the structure, with the exact command or wizard; "none" if not needed>

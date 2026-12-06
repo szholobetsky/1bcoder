@@ -34,7 +34,7 @@ def run(chat, args: str):
         obj = args.strip()
 
     if not obj:
-        print("usage: /flow visual_search <object> [path: <dir_or_glob>]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow visual_search <object> [path: <dir_or_glob>]")
         return
 
     files = _collect_files(path_arg) if path_arg else _collect_files(".")

@@ -1,0 +1,11 @@
+# build_fix -- deepagent_build --fix N: the tests of a spec failed; the code, the tests and their output
+# go back to the model, which fixes the code (the tests stay). A copy in .1bcoder/deepagent_tdd/ or
+# ~/.1bcoder/deepagent_tdd/ wins.
+The tests above failed. Read their output and fix the CODE so that they pass: the tests are not changed. Fix the cause the output shows (a missing table, a missing setting, a wrong name, a wrong result), keep everything else of the code as it is.
+
+Answer in exactly this form: for each code file you change, a line "== <its path>" and under it the whole fixed file in one code block. The shape of such an answer (the names are only placeholders -- use this project's own):
+
+== folder1/my_file_1.py
+```
+the whole fixed file
+```

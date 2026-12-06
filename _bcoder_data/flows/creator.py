@@ -340,7 +340,7 @@ def run(chat, args: str) -> None:
 
     task, files, test_cmd, model_override, max_turns, max_tokens = _parse_args(args)
     if not task:
-        print("usage: /flow creator <task> [file: <path> | files: <p1>,<p2>] "
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow creator <task> [file: <path> | files: <p1>,<p2>] "
               "[test: <cmd>] [--model <name>] [--max-turns N] [--max-tokens N]")
         return
 

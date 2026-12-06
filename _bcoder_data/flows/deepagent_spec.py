@@ -60,6 +60,23 @@ comment for the field-by-field history, why this isn't literally
 in format — markdown, tables, code, whatever the model finds natural —
 instead of forcing everything into single-line fields).
 
+The contract of the specs (2026-11-10, the author): before the first spec, ONE call writes
+.1bcoder/agreement/<plan>/contract_spec.md -- technologies, libraries, layout, data, tests and
+how a spec is accepted, principles and patterns, naming, errors, configuration, review, out of
+scope -- from the task, the plan's contract, the plan's tree, the customer's answers (the
+plan's QUESTIONS, /flow deepagent_clarify), the plan's facts, the person's instruction (a free
+text file: technologies, tests, a new project or an existing one, where it lies) and the
+project folder's tree. A person reads it ([1] go on [2] edit). The prompt is
+deepagent_tdd/contract_spec.txt (a copy in .1bcoder/ or ~/.1bcoder/ wins).
+  /flow deepagent_spec contract <plan_name> [--instruction FILE|"text"] [--project DIR] [--redo]
+                    (<plan_name> last = the newest plan)
+  /flow deepagent_spec <plan_name> [--instruction FILE] [--project DIR] ...  (writes it first
+                    when it is missing)
+Every spec then reads the plan's contract, the plan's facts, the specs' contract and the
+specs' own facts (ontology_spec.txt), and its leaf's answered questions; the whole spec, its
+facts too, is written in one call. The leaf's answers are also copied into the spec as
+CLARIFIED: (by Python, before SOURCE:).
+
 Example:
   /flow deepagent_spec plan5 --focus "backend correctness over UI polish"
   /flow deepagent_spec plan5 --profile phones
@@ -81,6 +98,8 @@ def _load_deepagent_md():
     return mod
 
 _dmd = _load_deepagent_md()
+_ag = _dmd._ag          # the plan's agreement (_agreement.py), shared with deepagent_md
+_AGDIR = {"dir": None}  # .1bcoder/agreement/<plan>, set by run()
 
 
 # ── system prompt (kept <=700 chars) ────────────────────────────────────────
@@ -166,6 +185,8 @@ _SPEC_SYSTEM = (
     "ACCEPTANCE CRITERIA:\n"
     "- <exact success condition and response>\n"
     "- <exact invalid-input condition and response>\n\n"
+    "HOW TO TEST:\n"
+    "- <a test: what it sets up, what it does, the exact result it checks>\n\n"
     "BOUNDARIES:\n"
     "- <scope excluded>"
 )
@@ -181,6 +202,7 @@ _HINT_ECHO_PHRASES = (
     "other specs needed first",
     "exact success condition and response",
     "exact invalid-input condition and response",
+    "what it sets up, what it does",
     "scope excluded",
     "<role>",
 )
@@ -288,7 +310,8 @@ def _leaf_sections(plan_dir: str, leaf_id: str) -> list:
     fpath = _dmd._item_path(plan_dir, leaf_id)
     if not _os.path.isfile(fpath):
         return []
-    lines = open(fpath, encoding="utf-8").read().splitlines(keepends=True)
+    text = _ag.strip_questions(open(fpath, encoding="utf-8").read())   # QUESTIONS: are not a section
+    lines = text.splitlines(keepends=True)
     body = "".join(lines[1:])   # drop "# {title}" line
     _preamble, sections = _dmd._split_sections(body)
 
@@ -307,6 +330,19 @@ def _leaf_sections(plan_dir: str, leaf_id: str) -> list:
     return result
 
 
+def _leaf_answers(plan_dir: str, leaf_id: str) -> list:
+    """[(question, answer)] the customer answered in the leaf's own QUESTIONS: section."""
+    fpath = _dmd._item_path(plan_dir, leaf_id)
+    if not _os.path.isfile(fpath):
+        return []
+    return [(q["q"], q["answer"]) for q in _ag.questions(open(fpath, encoding="utf-8").read())
+            if q["answer"]]
+
+
+def _clarified(answers: list) -> str:
+    return "\n".join(f"- {q}\n  ANSWER: {a}" for q, a in answers)
+
+
 def _default_spec_dir(plan_dir: str) -> str:
     """Mirror plan_dir's location under .1bcoder/spec/<plan_name>/ instead of
     .1bcoder/planMD/<plan_name>/ — sibling to planMD, same convention as
@@ -322,7 +358,7 @@ def _spec_path(spec_dir: str, leaf_id: str, sec_index: int) -> str:
 
 
 def _build_prompt(section_title: str, section_body: str, leaf_title: str,
-                  focus: str, chat_ctx: str) -> str:
+                  focus: str, chat_ctx: str, answers: list = None) -> str:
     # root_task deliberately does NOT appear here. It exists for
     # deepagent_md's `continue` subcommand, where re-seeding a growing tree
     # genuinely needs the exact original task for consistency. deepagent_spec
@@ -343,6 +379,9 @@ def _build_prompt(section_title: str, section_body: str, leaf_title: str,
         f"Section: {section_title}",
         f"\nSection text:\n{section_body}",
     ]
+    if answers:
+        parts.append("\nThe customer answered these questions about this part of the plan "
+                     "(keep to them exactly):\n" + _clarified(answers))
     if focus:
         parts.append(f"\nPriority note from the requester: {focus}")
     if chat_ctx:
@@ -359,7 +398,24 @@ _ECHO_RETRY_NOTE = (
 )
 
 
+def _agreement_block(focus: str) -> str:
+    """The plan's contract and facts, the specs' contract and facts; in mode inline (the
+    default) also the instruction to end the spec with its own facts -- one call."""
+    d = _AGDIR["dir"]
+    if not d:
+        return ""
+    ctx = _ag.spec_context(d, focus)
+    out = "\n\n" + ctx if ctx else ""
+    if _ag.STATE["mode"] == "inline":
+        out += "\n\n" + _ag.INSTRUCTION
+    return out
+
+
 def _generate_local(chat, prompt: str, label: str) -> str:
+    # the agreement is read now, not when the work list was built: each
+    # spec sees the triples of every spec written before it
+    if _AGDIR["dir"]:
+        prompt = prompt + _agreement_block(prompt[:800])
     msgs = [
         {"role": "system", "content": _SPEC_SYSTEM},
         {"role": "user", "content": prompt},
@@ -386,11 +442,15 @@ def _generate_local(chat, prompt: str, label: str) -> str:
 
 
 def _write_spec(spec_dir: str, project: str, leaf_id: str, sec_index: int,
-                title: str, body: str, source_ref: str) -> None:
+                title: str, body: str, source_ref: str, answers: list = None) -> None:
     spec_id = f"{leaf_id}.{sec_index}"
+    if _AGDIR["dir"]:
+        body = _ag.record(_AGDIR["dir"], spec_id, body, onto=_ag.ONTOLOGY_SPEC)
+    clarified = f"CLARIFIED:\n{_clarified(answers)}\n\n" if answers else ""
     content = (
         f"# {project}-{spec_id}: {title}\n\n"
         f"{body.strip()}\n\n"
+        f"{clarified}"
         f"SOURCE: [src: {source_ref}]\n"
     )
     with open(_spec_path(spec_dir, leaf_id, sec_index), "w", encoding="utf-8") as f:
@@ -451,7 +511,9 @@ def _review_feedback_regen(chat, prompt: str, label: str, spec_dir: str, project
     if not content:
         print("  [review] regeneration produced nothing -- keeping previous content")
         return None
-    _write_spec(spec_dir, project, leaf_id, sec_index, sec_title, content, source_ref)
+    plan_dir = _AGDIR.get("plan_dir")
+    _write_spec(spec_dir, project, leaf_id, sec_index, sec_title, content, source_ref,
+                _leaf_answers(plan_dir, leaf_id) if plan_dir else None)
     print(f"  -> spec_{leaf_id}.{sec_index}.md regenerated")
     return content
 
@@ -486,11 +548,158 @@ def _run_review_gate(chat, review_state, review_index, unit_id, content, prompt,
     return content
 
 
+# ── the contract of the specs: one call, before the first spec ───────────────
+
+def _prompt_text(name: str) -> str:
+    """deepagent_tdd/<name>.txt: project .1bcoder/ -> ~/.1bcoder/ -> _bcoder_data/ (the same
+    places as deepagent_skeleton's texts). Leading '#' lines are help for people."""
+    here = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    bases = [_os.path.join(_os.getcwd(), ".1bcoder"),
+             _os.path.join(_os.path.expanduser("~"), ".1bcoder"), here]
+    try:
+        import _bcoder_data
+        bases.append(_os.path.dirname(_os.path.abspath(_bcoder_data.__file__)))
+    except Exception:
+        pass
+    for base in bases:
+        path = _os.path.join(base, "deepagent_tdd", f"{name}.txt")
+        if _os.path.isfile(path):
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+            while lines and lines[0].startswith("#"):
+                lines.pop(0)
+            return "\n".join(lines).strip()
+    raise FileNotFoundError(f"deepagent_tdd/{name}.txt not found")
+
+
+def _contract_options(args: str):
+    """(args without them, instruction file, project folder)."""
+    out = []
+    for flag in ("--instruction", "--project"):
+        m = _re.search(flag + r'\s+(?:"([^"]+)"|(\S+))', args)
+        out.append((m.group(1) or m.group(2)) if m else "")
+        if m:
+            args = (args[:m.start()] + args[m.end():]).strip()
+    return _re.sub(r"\s{2,}", " ", args).strip(), out[0], out[1]
+
+
+_SKIP_DIRS = {"node_modules", "__pycache__", "venv", "env", "dist", "build", "target"}
+
+
+def _project_tree(folder: str, depth: int = 3, max_lines: int = 80) -> str:
+    """The folder's tree (no dot folders or files, no build/vendor folders), or what is
+    true when there is nothing to show."""
+    if not folder:
+        return "(not given)"
+    if not _os.path.isdir(folder):
+        return f"{folder}: does not exist yet (a new project)"
+    lines = []
+
+    def walk(d, level):
+        try:
+            names = sorted(_os.listdir(d))
+        except OSError:
+            return
+        for n in names:
+            if n.startswith(".") or n in _SKIP_DIRS:
+                continue
+            if len(lines) >= max_lines:
+                return
+            p = _os.path.join(d, n)
+            lines.append("  " * level + n + ("/" if _os.path.isdir(p) else ""))
+            if _os.path.isdir(p) and level + 1 < depth:
+                walk(p, level + 1)
+    walk(folder, 0)
+    if not lines:
+        return f"{folder}: empty (a new project)"
+    more = " (more not shown)" if len(lines) >= max_lines else ""
+    return f"{folder}:{more}\n" + "\n".join(lines)
+
+
+def _plan_files(plan_dir: str) -> list:
+    """[(node id or "index", path)] of the plan, the tree's order."""
+    out = [("index", _os.path.join(plan_dir, "index.md"))]
+    ids = sorted(_dmd._collect_node_ids(plan_dir), key=lambda x: tuple(int(p) for p in x.split(".")))
+    out += [(i, _dmd._item_path(plan_dir, i)) for i in ids]
+    return [(i, p) for i, p in out if _os.path.isfile(p)]
+
+
+def _plan_tree(plan_dir: str, max_chars: int = 3000) -> str:
+    lines = []
+    for nid, _p in _plan_files(plan_dir):
+        if nid == "index":
+            continue
+        lines.append("  " * (nid.count(".")) + f"{nid}. {_leaf_title(plan_dir, nid)}")
+    text = "\n".join(lines)
+    return text[:max_chars] + ("\n..." if len(text) > max_chars else "")
+
+
+def _plan_answers(plan_dir: str):
+    """(answered lines, open count) of every QUESTIONS: section in the plan."""
+    lines, open_ = [], 0
+    for nid, path in _plan_files(plan_dir):
+        for q in _ag.questions(open(path, encoding="utf-8").read()):
+            if q["answer"]:
+                lines.append(f"- [{nid}] {q['q']} -- {q['answer']}")
+            else:
+                open_ += 1
+    return "\n".join(lines), open_
+
+
+def _ensure_spec_contract(chat, plan_dir: str, instruction: str = "", project_dir: str = "",
+                          redo: bool = False) -> str:
+    """The specs' contract: there already, or one call writes it and a person reads it."""
+    adir = _ag.dir_for(plan_dir)
+    if not _ag.STATE["on"] or not _ag.STATE.get("contract", True):
+        return ""
+    have = _ag.read_contract(adir, "spec")
+    if have and not redo:
+        return have
+    meta = _dmd._load_meta(plan_dir)
+    task = _ag.task_with_levels(plan_dir, _root_task(plan_dir, meta))
+    # a file with the person's instruction, or the text itself (a script's {{INSTRUCTION}})
+    if instruction and _os.path.isfile(instruction):
+        instr = open(instruction, encoding="utf-8").read().strip()
+    else:
+        instr = (instruction or "").strip()
+    if not instr:
+        print("[deepagent_spec] no --instruction: the contract of the specs is chosen by the model alone")
+    answers, open_ = _plan_answers(plan_dir)
+    if open_:
+        print(f"[deepagent_spec] {open_} question(s) of the plan still open -- "
+              f"/flow deepagent_clarify {_os.path.basename(plan_dir)} answers them")
+    tree = _project_tree(project_dir)
+    if project_dir and ("empty" in tree.split("\n")[0] or "does not exist" in tree.split("\n")[0]):
+        print("[deepagent_spec] the project folder is empty: make its empty skeleton first "
+              "(it builds, starts and shows a hello world) -- the contract names it")
+    chars = int((int(getattr(chat, "num_ctx", 0) or 8192)) * 3.5 * 0.25)
+    filled = (_prompt_text("contract_spec")
+              .replace("{task}", task.strip() or "(none)")
+              .replace("{instruction}", instr or "(none given)")
+              .replace("{project}", tree)
+              .replace("{plan_contract}", _ag.read_contract(adir, "plan") or "(none)")
+              .replace("{tree}", _plan_tree(plan_dir) or "(empty)")
+              .replace("{answers}", answers or "(none)")
+              .replace("{facts}", _ag._ontology_context(adir, "", chars) or "(none)"))
+    print(f"[agreement] the contract of the specs ({len(filled)} chars of prompt)")
+    text = chat._stream_chat([{"role": "system", "content":
+                               "You write the contract every spec of a project keeps to. "
+                               "Output only the contract."},
+                              {"role": "user", "content": filled}]) or ""
+    if not text.strip():
+        print("[agreement] no contract of the specs written -- going on without one")
+        return ""
+    _ag.save_contract(adir, text, "spec")
+    if not _ag.agree(adir, "spec"):
+        return ""
+    return _ag.read_contract(adir, "spec")
+
+
 # ── entry point ──────────────────────────────────────────────────────────────
 
 def run(chat, args: str):
     """Transform an existing deepagent_md tree's leaves into atomic specs."""
-    args = args.strip()
+    args = _ag.configure(args.strip(), chat)
 
     if args.startswith("redo"):
         # /flow deepagent_spec redo <plan_dir> <unit_id> [--review]
@@ -504,7 +713,7 @@ def run(chat, args: str):
             rest = _re.sub(r'--review\b', '', rest).strip()
         parts = rest.split()
         if len(parts) < 2:
-            print("usage: /flow deepagent_spec redo <plan_dir> <unit_id> [--review]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow deepagent_spec redo <plan_dir> <unit_id> [--review]")
             return
         plan_name, unit_id = parts[0], parts[1]
         if "." not in unit_id:
@@ -517,13 +726,13 @@ def run(chat, args: str):
             print(f"[deepagent_spec] {unit_id} is not a valid unit id (expected <leaf_id>.<sec_index>)")
             return
 
-        base = _os.path.join(_os.getcwd(), ".1bcoder", "planMD")
-        plan_dir = plan_name if _os.path.isabs(plan_name) else _os.path.join(base, plan_name)
+        plan_dir = _ag.plan_path(plan_name)          # "last" = the newest plan
         if not _os.path.isdir(plan_dir):
             print(f"[deepagent_spec] not found: {plan_dir}")
             return
 
         spec_dir = _default_spec_dir(plan_dir)
+        _AGDIR["dir"] = _ag.dir_for(plan_dir) if _ag.STATE["on"] else None
         project = _project_name(plan_dir)
         leaf_title = _leaf_title(plan_dir, leaf_id)
 
@@ -547,12 +756,14 @@ def run(chat, args: str):
             _shutil.move(spec_file, dst)
             print(f"[deepagent_spec] backed up {unit_id} -> {dst}")
 
-        prompt = _build_prompt(sec_title, sec_body, leaf_title, "", "")
+        _AGDIR["plan_dir"] = plan_dir
+        answers = _leaf_answers(plan_dir, leaf_id)
+        prompt = _build_prompt(sec_title, sec_body, leaf_title, "", "", answers)
         content = _generate_local(chat, prompt, unit_id)
         if not content:
             print(f"[deepagent_spec] regeneration produced nothing for {unit_id}")
             return
-        _write_spec(spec_dir, project, leaf_id, sec_index, sec_title, content, source_ref)
+        _write_spec(spec_dir, project, leaf_id, sec_index, sec_title, content, source_ref, answers)
         print(f"[deepagent_spec] redo done: spec_{unit_id}.md")
 
         if review_flag:
@@ -560,6 +771,23 @@ def run(chat, args: str):
             review_state = {"mode": "ask"}
             _run_review_gate(chat, review_state, review_index, unit_id, content, prompt,
                              unit_id, spec_dir, project, leaf_id, sec_index, sec_title, source_ref)
+        return
+
+    args, instruction, project_dir = _contract_options(args)
+    if args.startswith("contract"):
+        # /flow deepagent_spec contract <plan> [--instruction FILE] [--project DIR] [--redo]
+        rest = args[len("contract"):].strip()
+        redo = bool(_re.search(r"--redo\b", rest))
+        plan_name = _re.sub(r"--redo\b|--yes\b|(?<!\S)-y\b", "", rest).strip().strip('"\'')
+        if not plan_name:
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow deepagent_spec contract <plan_name> "
+                  "[--instruction FILE] [--project DIR] [--redo]")
+            return
+        plan_dir = _ag.plan_path(plan_name)          # "last" = the newest plan
+        if not _os.path.isdir(plan_dir):
+            print(f"[deepagent_spec] not found: {plan_dir}")
+            return
+        _ensure_spec_contract(chat, plan_dir, instruction, project_dir, redo=redo)
         return
 
     fm = _re.search(r'--focus\s+"([^"]*)"', args)
@@ -592,18 +820,19 @@ def run(chat, args: str):
     predictable = "--predictable" in args
     args = args.replace("--predictable", "").strip()
 
-    plan_name = args.strip().strip('"\'')
+    # --yes is only read by the agreement (no question about a contract), not a plan's name
+    plan_name = _re.sub(r"--yes\b|(?<!\S)-y\b", "", args).strip().strip('"\'')
     if not plan_name:
-        print('usage: /flow deepagent_spec <plan_name> [--focus "<note>"] [--profile name] [--ctx N]')
+        print('NOT DONE - WRONG COMMAND FORMAT\nusage: /flow deepagent_spec <plan_name> [--focus "<note>"] [--profile name] [--ctx N]')
         return
 
-    base = _os.path.join(_os.getcwd(), ".1bcoder", "planMD")
-    plan_dir = plan_name if _os.path.isabs(plan_name) else _os.path.join(base, plan_name)
+    plan_dir = _ag.plan_path(plan_name)              # "last" = the newest plan
     if not _os.path.isdir(plan_dir):
         print(f"[deepagent_spec] not found: {plan_dir}")
         return
 
     spec_dir = output_override if output_override else _default_spec_dir(plan_dir)
+    _AGDIR["dir"] = _ag.dir_for(plan_dir) if _ag.STATE["on"] else None
     _os.makedirs(spec_dir, exist_ok=True)
 
     meta = _dmd._load_meta(plan_dir)
@@ -616,6 +845,11 @@ def run(chat, args: str):
     if not (meta and meta.get("task")):
         print(f"[deepagent_spec] no {_dmd._META_FILENAME} — using index.md's title as root task")
     project = _project_name(plan_dir)
+    _AGDIR["plan_dir"] = plan_dir
+    if _AGDIR["dir"]:
+        # the plan's step 0 when its tree was written without a contract
+        _ag.ensure_contract(_AGDIR["dir"], _ag.task_with_levels(plan_dir, root_task), "plan")
+        _ensure_spec_contract(chat, plan_dir, instruction, project_dir)
 
     all_ids = _dmd._collect_node_ids(plan_dir)
     if not all_ids:
@@ -637,9 +871,11 @@ def run(chat, args: str):
             if _os.path.isfile(_spec_path(spec_dir, leaf_id, sec_index)):
                 continue
             source_ref = f"item_{leaf_id}.md#{sec_index}"
+            answers = _leaf_answers(plan_dir, leaf_id)
             prompt = _build_prompt(sec_title, sec_body, title, focus,
-                                   _dmd._serialize_ctx(getattr(chat, "messages", []), ctx_n))
-            work.append((leaf_id, sec_index, sec_title, prompt, source_ref))
+                                   _dmd._serialize_ctx(getattr(chat, "messages", []), ctx_n),
+                                   answers)
+            work.append((leaf_id, sec_index, sec_title, prompt, source_ref, answers))
 
     if not work:
         print(f"[deepagent_spec] nothing to do — every leaf section in {plan_dir} already has a spec")
@@ -703,8 +939,12 @@ def run(chat, args: str):
             from concurrent.futures import ThreadPoolExecutor, as_completed as _as_completed
 
             def _one(indexed_item):
-                idx, (leaf_id, sec_index, sec_title, prompt, source_ref) = indexed_item
+                idx, (leaf_id, sec_index, sec_title, prompt, source_ref, answers) = indexed_item
                 host, model, _f = workers[idx % len(workers)]
+                # parallel: every unit sees the agreement as it was when the
+                # pool started (the specs of this run do not see each other)
+                if _AGDIR["dir"]:
+                    prompt = prompt + _agreement_block(prompt[:800])
                 content = _dmd._generate_worker(host, model, prompt, chat.num_ctx,
                                                 chat.params, system=_SPEC_SYSTEM)
                 if content and _looks_like_template_echo(content):
@@ -712,27 +952,27 @@ def run(chat, args: str):
                                                     chat.num_ctx, chat.params, system=_SPEC_SYSTEM)
                     if content and _looks_like_template_echo(content):
                         print(f"  [{leaf_id}.{sec_index}] WARNING: still echoes template wording after retry — kept anyway, needs manual review")
-                return leaf_id, sec_index, sec_title, content, source_ref
+                return leaf_id, sec_index, sec_title, content, source_ref, answers
 
             with ThreadPoolExecutor(max_workers=len(workers)) as pool:
                 futs = {pool.submit(_one, iw): iw for iw in enumerate(work)}
                 for fut in _as_completed(futs):
-                    leaf_id, sec_index, sec_title, content, source_ref = fut.result()
+                    leaf_id, sec_index, sec_title, content, source_ref, answers = fut.result()
                     done += 1
                     if content:
                         _write_spec(spec_dir, project, leaf_id, sec_index, sec_title,
-                                   content, source_ref)
+                                   content, source_ref, answers)
                         print(f"  [{done}/{len(work)}] spec_{leaf_id}.{sec_index}.md")
                     else:
                         print(f"  [{done}/{len(work)}] spec_{leaf_id}.{sec_index} — empty, skipped")
         else:
-            for leaf_id, sec_index, sec_title, prompt, source_ref in work:
+            for leaf_id, sec_index, sec_title, prompt, source_ref, answers in work:
                 label = f"{leaf_id}.{sec_index}"
                 content = _generate_local(chat, prompt, label)
                 done += 1
                 if content:
                     _write_spec(spec_dir, project, leaf_id, sec_index, sec_title,
-                               content, source_ref)
+                               content, source_ref, answers)
                     print(f"  [{done}/{len(work)}] spec_{leaf_id}.{sec_index}.md")
                     if review_state is not None:
                         _run_review_gate(chat, review_state, review_index, label, content,

@@ -1,6 +1,10 @@
 # Planning agent — explores the project and writes a step-by-step plan to plan.txt.
 # Read-only like /ask — never edits source files.
-# Output format: # Plan: <goal> / numbered steps / ### Summary / ### Example
+# Output format: # Plan: <goal> / ### Why / ### Files / ### Check (once for the whole plan)
+#   then one '## N. <step>' heading per step, any lines under it; ### Summary / ### Example.
+# The agent's plan iterator (file:plan.txt) takes one step per '## N.' heading; the other
+# sections go to the agent once as [plan context]. To split a plan by hand, put === lines
+# between the steps instead — when the file has ===, it is cut only there.
 # Plan is saved automatically to plan.txt via on_done when the agent finishes.
 # Best for: designing a feature before coding, splitting a large task into steps.
 # After /planning completes, read plan.txt then run /advance or /coder to execute it.
@@ -26,21 +30,29 @@ system =
     Strategy:
     1. If project structure is not yet in context use ACTION: /tree
     2. To see a specific directory's contents use ACTION: /ls [path]
-    3. To locate using of relevant identifiers(single word, no quotes) use ACTION: /map find \keyword
-    4. To see link of relevant identifiers(single word, no quotes) use ACTION: /map find keyword
-    5. To see who link to relevant identifiers(single word, no quotes) use ACTION: /map find -keyword
-    6. To see paths between two program identifiers(single word, no quotes) use ACTION: /map trace keyword1 keyword2
-    7. To search keyword(single word, no quotes) in file content use ACTION: /find keyword -c
-    8. To search in file name use ACTION: /find keyword -f -i
-    9. To search all files *.txt by extension use /ACTION: find \.+ --ext txt
-    10. To read file dir/log.txt use ACTION: /read dir/log.txt
-    11. Once you have enough context, write the complete plan as your final reply — no ACTION line.
+    3. To find the files a task is about use ACTION: /search_code <words of the task>  (meaning, task history and code identifiers together; if it says there is no index here, use /grep)
+    4. To search file content use ACTION: /grep keyword
+    5. To find files by name use ACTION: /find_file part_of_name   (e.g. /find_file .txt)
+    6. To read file dir/log.txt use ACTION: /read dir/log.txt
+    7. Once you have enough context, write the complete plan as your final reply — no ACTION line.
 
-    Plan format:
-    - Title line: # Plan: <goal>
-    - Numbered steps, each on its own line: 1. Do X in file Y
-    - Add a ### Summary section at the end explaining the overall approach
-    - Add a ### Example section if a concrete usage example helps clarify the goal
+    Plan format — fill in every <...>, write each section and each step once:
+    # Plan: <goal>
+    ### Why
+    <why the change is needed, 1-3 lines>
+    ### Files
+    - <a file you saw with /read, /ls or /search_code, or a new file> — <what changes in it>
+    ### Check
+    <a command or test to run, or what to look at>
+    ## 1. <first step>
+    <what to do and in which file>
+    ## 2. <next step>
+    <what to do and in which file>
+    ### Summary
+    <the approach in 1-3 lines>
+
+    Every step starts with its own heading line: two #, the number, a dot, then the step.
+    A simple task needs 1-3 steps. Leave out a section you have nothing true to write in.
 
     All keyword provided to commands as single word, no quotes.
     Never edit source files. Your final reply is the plan — do not add any ACTION line.
@@ -53,16 +65,9 @@ tools =
     read
     tree
     ls
-    find
-    map index
-    map find
-    map trace
-    map keyword
-
-aliases =
-    /kw   = /map keyword extract {{args}} -f -c
-    /sym  = /map find {{args}}
-    /grep = /find {{args}} -c
+    grep
+    find_file
+    search_code
 
 examples =
     /plan add JWT authentication to the REST API

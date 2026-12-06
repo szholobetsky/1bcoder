@@ -37,6 +37,12 @@ def test_search_tool_drops_limits_and_quotes_pattern():
     ]
 
 
+def test_repo_browser_search_code_is_our_search_code():
+    calls = [{"function": {"name": "repo_browser.search_code",
+                           "arguments": {"path": "src", "query": "identifier length rule", "max_results": 20}}}]
+    assert chat._tool_calls_to_actions(calls) == ["ACTION: /search_code identifier length rule"]
+
+
 def test_bash_grep_becomes_grep_and_wrapper_is_unwrapped():
     calls = [{"function": {"name": "bash", "arguments": {"command": "bash -lc 'grep -R \"Validation\" server/web | head'"}}},
              {"function": {"name": "shell", "arguments": {"command": ["bash", "-lc", "grep -rn key core.properties"]}}},

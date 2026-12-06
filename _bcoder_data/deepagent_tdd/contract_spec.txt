@@ -1,0 +1,42 @@
+# contract_spec -- the contract of the specs (deepagent_spec): written in ONE call before the
+# first spec, read by every spec. Placeholders: {task} {instruction} {project} {plan_contract}
+# {tree} {answers} {facts}. A copy in .1bcoder/deepagent_tdd/ or ~/.1bcoder/deepagent_tdd/ wins.
+Before the specs of this plan are written, write the contract every spec keeps to. Whoever writes one spec sees only that spec's own part of the plan, never the other specs: everything the specs must do the same way is decided here, once, for the whole project.
+
+Write it as one text, in these parts, each under its own heading:
+1. Technologies: the language(s), the frameworks, the storage, how the system starts; which part of the work lives where -- what the user sees, the rules and computations, the stored data.
+2. Libraries: the only libraries a spec may use; nothing else is added.
+3. Project layout: the folders and which kind of file goes where. A new project starts from its empty skeleton, which builds, starts and shows a hello world before the first spec: say what it is.
+4. Data: the stored things and their names, how the structure is created and how it changes.
+5. Tests: the kinds of tests, what each kind checks, the tools, where the tests live; how a spec is accepted -- what must pass.
+6. Principles and patterns the code follows.
+7. Naming rules: files, classes, functions, tables, fields, routes, messages.
+8. Errors: how a failure is reported, to the user and in the logs.
+9. Configuration: settings, secrets, environments.
+10. Review: what a reviewer checks in every spec.
+11. Out of scope: what no spec does.
+
+Keep to the person's instruction and to the customer's answers: where they decide, decide nothing else. Where nothing decides, choose one thing and say it plainly: one choice each, no alternatives, exact names. A line or a few per part.
+
+Task:
+{task}
+
+The person's instruction:
+{instruction}
+
+The project folder:
+{project}
+
+The plan's contract:
+{plan_contract}
+
+The plan (its tree):
+{tree}
+
+The customer's answers:
+{answers}
+
+Agreed in the plan:
+{facts}
+
+Output only the contract.

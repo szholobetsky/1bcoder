@@ -24,6 +24,8 @@ Usage:
   /flow glossary relink [--project P]
   /flow glossary html [--project P]
   /flow glossary contents [--project P]
+  /flow glossary vectors [--project P] [--full]   simargl index of the articles (<glossary>/.simargl):
+                                                  alkonost's article search, Magura's --expand
   /flow glossary <term1> \\term2 -term3 [--project P]
 
 index flags:
@@ -74,6 +76,10 @@ index flags:
                      memory, and the two machines work at once: KIND: is then judged on a
                      second thread (a pipeline) while the next chunk's terms are listed. On one
                      host jev stays inline — parallel calls there would only compete
+  --jev-min-seen N  KIND: is asked once a term has come up N times (default 2; 1 = every new
+                     term at once): a term seen once is mostly a phrase of one sentence, and jev
+                     was the slowest part of a run. A task key (SONAR-123), a number or a version
+                     is noise by rule, without a question
   --terms-only      only the TERMS: call per chunk — no DEFINITION:/FACTS: calls and no
                      think-step for code (1 LLM call per chunk instead of 1 + 2 per term):
                      which words are terms and how often they come up, cheaply, for a
@@ -268,10 +274,13 @@ def _read_term_file(project: str, term: str) -> dict:
     kterm = _kebab(term)
     path = _term_path(project, kterm)
     if not _os.path.isfile(path):
-        return {"term": kterm, "definitions": [], "facts": [], "links": [], "synonyms": [], "kind": [], "seen": [],
-                "history": []}
+        return {"term": kterm, "names": [], "definitions": [], "facts": [], "links": [], "synonyms": [], "kind": [],
+                "seen": [], "history": []}
     text = open(path, encoding="utf-8").read()
-    definitions, facts, links, history = [], [], [], []
+    definitions, facts, links, history, names = [], [], [], [], []
+    m = _re.search(r'NAME:\n(.*?)(?=\nDEFINITION:|\Z)', text, _re.DOTALL)
+    if m:
+        names = [l.lstrip("-*").strip() for l in m.group(1).splitlines() if l.strip()]
     m = _re.search(r'DEFINITION:\n(.*?)(?=\nFACTS:|\nLINK:|\nHISTORY:|\Z)', text, _re.DOTALL)
     if m:
         block = m.group(1).strip()
@@ -303,13 +312,19 @@ def _read_term_file(project: str, term: str) -> dict:
     m = _re.search(r'HISTORY:\n(.*)\Z', text, _re.DOTALL)
     if m:
         history = [l.lstrip("-*").strip() for l in m.group(1).splitlines() if l.strip()]
-    return {"term": kterm, "definitions": definitions, "facts": facts, "links": links,
+    return {"term": kterm, "names": names, "definitions": definitions, "facts": facts, "links": links,
             "synonyms": synonyms, "kind": kind, "seen": seen, "history": history}
 
 
 def _write_term_file(project: str, term: str, data: dict) -> None:
     kterm = _kebab(term)
-    lines = [f"# {kterm}", "", "DEFINITION:"]
+    lines = [f"# {kterm}", ""]
+    if data.get("names"):
+        # the names the model wrote with brackets; the file and glossary.md go by the name without them
+        lines.append("NAME:")
+        lines += [f"- {n}" for n in data["names"]]
+        lines.append("")
+    lines.append("DEFINITION:")
     for d in data.get("definitions", []):
         lines.append(f"- {d}")
     lines.append("")
@@ -680,12 +695,40 @@ def _save_term(project: str, kterm: str, data: dict, is_new: bool) -> None:
             _add_term(project, kterm)
 
 
+_JEV_MIN_SEEN = 2             # KIND: asked once a term has come up this many times
+
+# a task key (sonar-12006), a number or a version (6-7, v2-1), one or two letters: noise by rule,
+# no question asked — a run on task titles once sent 726 task keys to jev
+_RULE_NOISE = _re.compile(r"^(?:[a-z][a-z0-9]*-\d+|v?\d+(?:-\d+)*)$")
+
+
+def _rule_noise(kterm: str) -> bool:
+    return len(kterm) < 3 or bool(_RULE_NOISE.match(kterm))
+
+
 def _judge_kinds(project: str, jset: dict, chunk_text: str, tag: str, terms: list) -> None:
-    """KIND: for the terms of a chunk that have none yet — one group of questions per call."""
+    """KIND: for the terms of a chunk that have none yet — one group of questions per call.
+    Asked only once a term has come up min_seen times (--jev-min-seen, default 2): most terms seen
+    once are a phrase of one sentence, and jev was the slowest part of a run. Rule noise gets
+    its KIND without a question."""
+    min_seen = int(jset.get("min_seen") or 1)
+    todo = []
     with _TERM_LOCK:
-        todo = [t for t in dict.fromkeys(terms)
-                if _os.path.isfile(_term_path(project, _kebab(t)))
-                and not _read_term_file(project, _kebab(t)).get("kind")]
+        for t in dict.fromkeys(terms):
+            kt = _kebab(t)
+            if not _os.path.isfile(_term_path(project, kt)):
+                continue
+            data = _read_term_file(project, kt)
+            if data.get("kind"):
+                continue
+            if _rule_noise(kt):
+                data["kind"] = [f"noise 1.00{tag}"]
+                _write_term_file(project, kt, data)
+                _JEV_STATS["kind_noise_by_rule"] = _JEV_STATS.get("kind_noise_by_rule", 0) + 1
+                continue
+            if len(data.get("seen", [])) < min_seen:
+                continue                                   # asked when it comes up again
+            todo.append(t)
     if not todo:
         return
     kinds = _jev_kinds(jset, chunk_text, todo)
@@ -1123,8 +1166,30 @@ class _StopIndexing(Exception):
     """Raised on user 'q' (1bcoder Ctrl+C prompt) or a web Stop button —
     unwinds out of the file/chunk/term loops in _cmd_index cleanly. Nothing
     special to save on the way out: every term is already written to disk
-    immediately after it's processed."""
+    immediately after it's processed. A reason (str) is printed instead of
+    "stopped by user" — the model's host failing call after call."""
     pass
+
+
+# Failed model calls of this run. A failed request returns "" like an empty reply (chat.last_error
+# tells them apart): a file read with failures is not recorded in _index.json, so the next run reads
+# it again — a run against a missing model (404) once recorded 50 files with no term read. Several
+# failures in a row stop the run: the host or the model is gone, the other files would fail too.
+_MAX_FAILED_IN_A_ROW = 3
+_LLM_FAILS = {"total": 0, "row": 0, "last": ""}
+
+
+def _note_llm_result(chat) -> None:
+    err = getattr(chat, "last_error", "") or ""
+    if not err:
+        _LLM_FAILS["row"] = 0
+        return
+    _LLM_FAILS["total"] += 1
+    _LLM_FAILS["row"] += 1
+    _LLM_FAILS["last"] = err
+    if _LLM_FAILS["row"] >= _MAX_FAILED_IN_A_ROW:
+        raise _StopIndexing(f"{_LLM_FAILS['row']} model calls failed in a row ({err[:200]}) — "
+                            f"is the model on the host? (`ollama list` there; 404 = no such model)")
 
 
 def _check_cancel(chat) -> None:
@@ -1160,12 +1225,41 @@ def _on_ctrl_c() -> str:
     return f"retry:{hint}"
 
 
+# How long a reply of each call may be, in tokens, unless /param num_predict (max_tokens) is set:
+# a small model caught in a loop ("- The rule's policy is defined as "upper"." hundreds of times)
+# otherwise writes until the context ends. Enough for a real answer of each kind; the TERMS: line
+# of a 4000-token chunk, the think-step on code and a table profile get more room.
+_REPLY_TOKENS = {"terms": 1024, "definition": 256, "facts": 512, "think": 1024, "tabular": 768}
+
+
+def _reply_cap(system: str) -> int:
+    for kind, prompt in (("terms", _TERMS_SYSTEM), ("definition", _DEFINITION_SYSTEM),
+                         ("facts", _FACTS_SYSTEM), ("think", _THINK_CODE_SYSTEM), ("tabular", _TABULAR_SYSTEM)):
+        if system == prompt:
+            return _REPLY_TOKENS[kind]
+    return max(_REPLY_TOKENS.values())
+
+
+def _stream_capped(chat, msgs, system: str):
+    """chat._stream_chat with the reply capped for this call only — the person's own num_predict
+    (or max_tokens) wins, and chat.params is left as it was."""
+    params = getattr(chat, "params", None)
+    key = "max_tokens" if getattr(chat, "provider", "") == "openai" else "num_predict"
+    if not isinstance(params, dict) or "num_predict" in params or "max_tokens" in params:
+        return chat._stream_chat(msgs)
+    params[key] = _reply_cap(system)
+    try:
+        return chat._stream_chat(msgs)
+    finally:
+        params.pop(key, None)
+
+
 def _llm(chat, system: str, prompt: str) -> str:
     _check_cancel(chat)
     msgs = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
     while True:
         try:
-            raw = chat._stream_chat(msgs)
+            raw = _stream_capped(chat, msgs, system)
         except KeyboardInterrupt:
             raw = None
         # chat.py's real _stream_chat already catches KeyboardInterrupt itself
@@ -1188,6 +1282,7 @@ def _llm(chat, system: str, prompt: str) -> str:
                 print("  [glossary] retrying...")
             continue
         result = raw.strip()
+        _note_llm_result(chat)
         _check_cancel(chat)
         return result
 
@@ -1235,10 +1330,40 @@ _TABULAR_SYSTEM = (
 
 
 def _extract_terms_marker(raw: str) -> list:
+    """The TERMS: line split at the commas outside brackets: "config file types (setup.cfg,
+    tox.ini)" is one candidate, not "config file types (setup.cfg" and "tox.ini)"."""
     m = _re.search(r'TERMS:\s*(.+)', raw)
     if not m:
         return []
-    return [t.strip() for t in m.group(1).split(",") if t.strip()]
+    out, buf, depth = [], [], 0
+    for ch in m.group(1):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            out.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    out.append("".join(buf))
+    return [t.strip() for t in out if t.strip()]
+
+
+_BRACKETED = _re.compile(r"\s*(\([^()]*\)|\[[^\[\]]*\])")
+
+
+def _term_name(cand: str) -> str:
+    """The name a candidate is filed under — its file, its line in glossary.md: without the
+    parts in brackets, which a small model fills with examples ("config file types (setup.cfg,
+    tox.ini)" -> "config file types"). The whole candidate stays in the article's NAME:. A
+    bracket the model never closed is cut to the end; a name that is all brackets ("[sqlfluff]")
+    stays as it is."""
+    s, prev = cand, None
+    while s != prev:
+        prev, s = s, _BRACKETED.sub("", s)
+    s = " ".join(_re.sub(r"\s*[\(\[].*$", "", s).split())
+    return s if _kebab(s) else cand.strip()
 
 
 # Some small-model replies echo a fragment of the system instructions after
@@ -1290,13 +1415,17 @@ _LEAKED_LABEL_PREFIXES = ("term:", "definition:", "define:")
 
 
 def _extract_facts_marker(raw: str) -> list:
-    facts = []
+    """The '- ' lines of a reply, each once: a small model in a loop repeats the same few lines
+    until it is cut off — the repeats are no new facts (spacing and case do not make one)."""
+    facts, seen = [], set()
     for line in raw.splitlines():
         m = _re.match(r'^\s*[-*]\s*(.+)', line)
         if not m:
             continue
         fact = m.group(1).strip()
-        if fact and not fact.lower().startswith(_LEAKED_LABEL_PREFIXES):
+        key = " ".join(fact.lower().split())
+        if fact and key not in seen and not fact.lower().startswith(_LEAKED_LABEL_PREFIXES):
+            seen.add(key)
             facts.append(fact)
     return facts
 
@@ -1368,8 +1497,9 @@ def _process_chunk(chat, project: str, chunk_text: str, bucket: str,
     # small models repeat terms in one TERMS: line ("search.py, …, search.py") —
     # each term once per chunk, by its file name, so "Search.py" is a repeat too
     seen_keys = set()
+    key = lambda c: _kebab(_term_name(c))
     candidates = [c for c in candidates
-                  if _kebab(c) and not (_kebab(c) in seen_keys or seen_keys.add(_kebab(c)))]
+                  if key(c) and not (key(c) in seen_keys or seen_keys.add(key(c)))]
     if not candidates:
         return []
 
@@ -1378,15 +1508,19 @@ def _process_chunk(chat, project: str, chunk_text: str, bucket: str,
 
     total_terms = len(candidates)
     for term_idx, cand in enumerate(candidates, 1):
-        kterm = _kebab(cand)
+        name = _term_name(cand)
+        kterm = _kebab(name)
         if not kterm:
             continue
         print(f"    term: {term_idx}/{total_terms}  {cand}  "
               f"chunk: {chunk_idx}/{total_chunks}  file: {file_idx}/{total_files}")
         is_new = kterm not in known
-        data = ({"term": kterm, "definitions": [], "facts": [], "links": [], "synonyms": [], "seen": [], "history": []}
+        data = ({"term": kterm, "names": [], "definitions": [], "facts": [], "links": [], "synonyms": [],
+                 "seen": [], "history": []}
                 if is_new else _read_term_file(project, kterm))
         data.setdefault("seen", []).append(tag.strip().strip("[]"))
+        if name != cand.strip() and cand.strip() not in data.setdefault("names", []):
+            data["names"].append(cand.strip())             # the name as the model wrote it, brackets and all
         if terms_only:
             _save_term(project, kterm, data, is_new)
             if is_new:
@@ -1441,7 +1575,7 @@ def _process_chunk(chat, project: str, chunk_text: str, bucket: str,
 
     # --jev: what the terms not judged yet are — on the other thread, while this one reads the next chunk
     if jset:
-        terms = [c for c in candidates if _kebab(c)]
+        terms = [_term_name(c) for c in candidates if key(c)]
         if kind_queue is not None:
             _put(kind_queue, ("chunk", chunk_text, tag, terms))
         else:
@@ -1512,21 +1646,22 @@ def _cmd_index(chat, rest: str) -> None:
     prune, rest = _pop_flag(rest, "--prune")
     jev_model, rest = _pop_flag(rest, r'--jev-model\s+(\S+)', regex=True)
     jev_host, rest = _pop_flag(rest, r'--jev-host\s+(\S+)', regex=True)
+    jev_min_seen, rest = _pop_flag(rest, r'--jev-min-seen\s+(\d+)', regex=True)
     use_jev, rest = _pop_flag(rest, "--jev")
 
     path = rest.strip().strip('"\'')
     if not path:
-        print("usage: /flow glossary index <path> [--project P] [--chunk 1000] [--overlap 50]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow glossary index <path> [--project P] [--chunk 1000] [--overlap 50]")
         print("       [--redefine] [--refact] [--crosslink] [--unique] [--tabular]")
-        print("       [--synonyms [--synonym-threshold N]] [--terms-only] [--all] [--prune] [--jev] [--jev-model M] [--jev-host H]")
+        print("       [--synonyms [--synonym-threshold N]] [--terms-only] [--all] [--prune] [--jev] [--jev-model M] [--jev-host H] [--jev-min-seen N]")
         return
 
     unknown = [t for t in path.split() if t.startswith("--")]
     if unknown:
         print(f"[glossary] unknown flag(s) for index: {', '.join(unknown)}")
-        print("usage: /flow glossary index <path> [--project P] [--chunk 1000] [--overlap 50]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow glossary index <path> [--project P] [--chunk 1000] [--overlap 50]")
         print("       [--redefine] [--refact] [--crosslink] [--unique] [--tabular]")
-        print("       [--synonyms [--synonym-threshold N]] [--terms-only] [--all] [--prune] [--jev] [--jev-model M] [--jev-host H]")
+        print("       [--synonyms [--synonym-threshold N]] [--terms-only] [--all] [--prune] [--jev] [--jev-model M] [--jev-host H] [--jev-min-seen N]")
         return
 
     chunk_chars = chunk_tokens * _CHARS_PER_TOKEN
@@ -1537,6 +1672,7 @@ def _cmd_index(chat, rest: str) -> None:
         jset = _jev_setup(chat, jev_model, jev_host)
         if jset is None:
             return
+        jset["min_seen"] = int(jev_min_seen) if jev_min_seen else _JEV_MIN_SEEN
         _JEV_STATS.clear()
 
     manifest = _load_manifest(project)
@@ -1584,7 +1720,14 @@ def _cmd_index(chat, rest: str) -> None:
         worker.start()
         print(f"[glossary] jev on {jset['host']} beside the glossary model: two threads (a pipeline)")
 
-    def finish_file(key, sig):
+    _LLM_FAILS.update(total=0, row=0, last="")
+
+    def finish_file(key, sig, fails_before):
+        if _LLM_FAILS["total"] > fails_before:
+            # a model call failed inside it: what it gave stays, but the next run reads it again
+            print(f"[glossary] {key}: {_LLM_FAILS['total'] - fails_before} model call(s) failed — "
+                  f"not marked read, the next run reads it again")
+            return
         if kind_queue is not None:
             _put(kind_queue, ("done", key, sig))        # after the file's chunks: recorded once they are judged
         else:
@@ -1594,6 +1737,7 @@ def _cmd_index(chat, rest: str) -> None:
     try:
         for file_idx, (fp, bucket, ext, text) in enumerate(files, 1):
             key = _src_key(fp)
+            fails_before = _LLM_FAILS["total"]
             if src_index is None:
                 src_index = _source_index(project)
             if key in src_index:
@@ -1606,14 +1750,14 @@ def _cmd_index(chat, rest: str) -> None:
                 print(f"[glossary] file: {file_idx}/{total_files}  {fp} — tabular")
                 with _TERM_LOCK:
                     _process_tabular(chat, project, fp, text)
-                finish_file(key, _file_sig(fp))
+                finish_file(key, _file_sig(fp), fails_before)
                 continue
 
             chunks = (_code_chunks(text, ext, chunk_chars, overlap_chars) if bucket == "code"
                       else _char_chunks(text, chunk_chars, overlap_chars))
             chunks = [c for c in chunks if c[0].strip()]
             if not chunks:
-                finish_file(key, _file_sig(fp))
+                finish_file(key, _file_sig(fp), fails_before)
                 continue
 
             total_chunks = len(chunks)
@@ -1630,10 +1774,11 @@ def _cmd_index(chat, rest: str) -> None:
                 if touched:
                     print(f"    terms: {', '.join(touched)}")
                 total_touched.update(touched)
-            finish_file(key, _file_sig(fp))                 # fully read: the next run skips it unless it changes
-    except _StopIndexing:
+            finish_file(key, _file_sig(fp), fails_before)   # fully read: the next run skips it unless it changes
+    except _StopIndexing as e:
         stop.set()
-        print("\n[glossary] stopped by user — work saved so far")
+        print(f"\n[glossary] stopped: {e} — work saved so far; the file being read is read again next run"
+              if str(e) else "\n[glossary] stopped by user — work saved so far")
     except KeyboardInterrupt:
         stop.set()
         print("\n[glossary] interrupted — work saved so far; the file being read is read again next run")
@@ -1679,7 +1824,7 @@ def _cmd_show(chat, rest: str) -> None:
         tokens = tokens[:-1]
     term = " ".join(tokens).strip()
     if not term:
-        print("usage: /flow glossary show <term> [ctx] [--project P]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow glossary show <term> [ctx] [--project P]")
         return
 
     kterm = _kebab(term)
@@ -1698,7 +1843,7 @@ def _cmd_extract(chat, rest: str) -> None:
     project, rest = _pop_project(rest)
     query = rest.strip()
     if not query:
-        print("usage: /flow glossary extract <query> [--project P]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow glossary extract <query> [--project P]")
         return
     hits = extract(query, _load_terms(project))
     if not hits:
@@ -1711,7 +1856,7 @@ def _cmd_find(chat, rest: str) -> None:
     project, rest = _pop_project(rest)
     text = rest.strip()
     if not text:
-        print("usage: /flow glossary find <text> [--project P]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow glossary find <text> [--project P]")
         return
     words = [w.lower() for w in _re.findall(r'\w+', text) if len(w) >= 3]
     if not words:
@@ -1795,7 +1940,7 @@ def _cmd_filter(project_and_tokens: str) -> None:
     project, rest = _pop_project(project_and_tokens)
     tokens = rest.split()
     if not tokens:
-        print("usage: /flow glossary <term1> \\term2 -term3 [--project P]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow glossary <term1> \\term2 -term3 [--project P]")
         return
     hits = _query_filter(project, tokens)
     if not hits:
@@ -1913,6 +2058,36 @@ def _cmd_html(chat, rest: str) -> None:
           " (and _contents.md)")
 
 
+# ── vectors — the glossary's own simargl index ───────────────────────────────
+# The same store alkonost's Glossary tab builds (<glossary>/.simargl, project "glossary"):
+# its article search, and Magura's `--expand` (task -> the terms nearest by meaning: "longer
+# than 8 characters" -> min-alias-length, max-line-length) read it. The glossary keeps it
+# beside its articles, so a reader never builds one of its own.
+
+_VECTORS_PROJECT = "glossary"
+
+
+def _cmd_vectors(chat, rest: str) -> None:
+    project, rest = _pop_project(rest)
+    full, rest = _pop_flag(rest, "--full")
+    gdir = _glossary_dir(project)
+    if not _load_terms(project):
+        print(f"[glossary] no terms indexed yet (project: {project})")
+        return
+    import subprocess as _sp
+    cmd = ["simargl", "index", "files", gdir, "--project", _VECTORS_PROJECT,
+           "--store-dir", _os.path.join(gdir, ".simargl")] + (["--full"] if full else [])
+    print(f"[glossary] vectors: {' '.join(cmd)}")
+    try:
+        r = _sp.run(cmd, cwd=gdir, text=True, encoding="utf-8", errors="replace",
+                    env=dict(_os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"))
+    except OSError as e:
+        print(f"[glossary] vectors: could not start simargl ({e}) — pip install simargl")
+        return
+    print(f"[glossary] vectors: {'done' if r.returncode == 0 else 'simargl failed, exit ' + str(r.returncode)}"
+          f" — {_os.path.join(gdir, '.simargl')}")
+
+
 # ── entry point ──────────────────────────────────────────────────────────────
 
 def run(chat, args: str) -> None:
@@ -1938,5 +2113,7 @@ def run(chat, args: str) -> None:
         _cmd_html(chat, rest)
     elif sub == "contents":
         _cmd_contents(chat, rest)
+    elif sub == "vectors":
+        _cmd_vectors(chat, rest)
     else:
         _cmd_filter(args)

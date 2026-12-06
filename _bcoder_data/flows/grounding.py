@@ -54,7 +54,7 @@ def _search_keyword(chat, kw: str) -> str:
 
 def run(chat, args: str):
     if not args.strip():
-        print("usage: /flow grounding <text or phrase>")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow grounding <text or phrase>")
         return
 
     print(f"[grounding] extracting keywords from: {args}")

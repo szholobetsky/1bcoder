@@ -138,3 +138,23 @@ def test_read_without_capture_still_injects(cli, tmp_path):
     (tmp_path / "my.txt").write_text("alpha\n", encoding="utf-8")
     cli._route("/read my.txt")
     assert len(cli.messages) == 1 and "alpha" in cli.messages[0]["content"]
+
+
+def test_agent_continue_takes_feedback_and_goes_on(cli, monkeypatch):
+    """[c]ontinue at "no ACTION — done": the feedback joins the agent's context, the
+    loop runs on (with fresh turns, even at max_turns), and the next answer ends it."""
+    cli._agent_ctx = 0
+    replies = iter(["first answer", "second answer"])
+    seen = []
+    def fake_chat(msgs, hint=""):
+        seen.append([m["content"] for m in msgs])
+        return next(replies)
+    monkeypatch.setattr(cli, "_stream_chat", fake_chat, raising=False)
+    monkeypatch.setattr(cli, "_sep", lambda *a, **k: None, raising=False)
+    keys = iter(["c", "add the tests too", "s"])
+    monkeypatch.setattr(chat, "_input", lambda *a, **k: next(keys))
+    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "task"}]
+    cli._run_agent_loop("agent", msgs, max_turns=1, auto_exec=False, auto_apply=False)
+    assert len(seen) == 2
+    assert any("add the tests too" in c for c in seen[1])
+    assert cli.messages[-1]["content"].endswith("second answer")

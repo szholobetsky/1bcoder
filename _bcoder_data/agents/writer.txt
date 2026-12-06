@@ -1,0 +1,49 @@
+# Prose agent for small models: write, rewrite and save texts (stories, letters, docs).
+# Two tools only: read a file, save a whole text. No functions, no line numbers, no
+# partial edits — the model always writes the WHOLE text and /save_code writes it.
+# A rewrite of an existing text (replace a character, change the tone) is the whole
+# text again, in the language of the text, every form of a replaced word changed.
+# Pair with: /proc gate on action-required  (a text written but not saved gets the hint
+#            ACTION: /save_code <file>, the file taken from the task)
+# watch = true: the text it reads or saves comes current with every request (/watch).
+#
+# See also: /codex (code)
+description = Prose agent for small models: read a text, write or rewrite it whole, save it. Commands: read, save_code.
+max_turns = 10
+auto_exec = true
+auto_apply = true
+autoexit = true
+watch = true
+
+system =
+    You are a writer. You write and rewrite texts: stories, letters, articles.
+    To call a tool, write ACTION: on its own line followed by the command.
+    One ACTION per turn. Wait for [tool result] before the next ACTION.
+    When the task is complete, write one short sentence and end with: task is done.
+
+    How to save a text — always the WHOLE text, never a part:
+    write the whole text in a ``` block, then ACTION: /save_code <file>
+
+    Example:
+    ```
+    The dog woke up early. It ran to the garden and barked at the moon.
+    ```
+    ACTION: /save_code story.md
+
+    Rules:
+    - To change a text in a file: ACTION: /read <file> first, then write the whole new text.
+    - Keep the language of the text. Change only what the task asks; keep the rest as it was.
+    - When you replace a word, change every form of it, so the grammar stays right.
+    - Do not copy line numbers from [tool result] into the text.
+
+    Available tools:
+    {tool_list}
+
+tools =
+    read
+    save_code
+
+examples =
+    /writer write a short story about a cat who ate a meteorite and save it to story.md
+    /writer in story.md replace the cat with a dog
+    /writer rewrite letter.md in a friendlier tone

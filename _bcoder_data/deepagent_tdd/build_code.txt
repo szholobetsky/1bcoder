@@ -1,0 +1,11 @@
+# build_code -- deepagent_build, the first of two calls per spec: the real code of the files this spec
+# touched, from their idea cards (deepagent_pseudo). A copy in .1bcoder/deepagent_tdd/ or
+# ~/.1bcoder/deepagent_tdd/ wins.
+Write the real, working code of the files of this one spec, from their idea cards above: everything the cards say, in the language and with the libraries of the contract above. A code file already written (shown above) is written again whole, with what this spec adds or changes; the rest of it stays as it is. Every step this spec asks for must be in the code.
+
+Answer in exactly this form: for each file, a line "== <its path>" and under it the whole file in one code block. The shape of such an answer (the names are only placeholders -- use this project's own):
+
+== folder1/my_file_1.py
+```
+the whole file
+```

@@ -33,18 +33,16 @@ system =
        (start shallow — a deeper tree on a large codebase floods context with
        irrelevant noise; only go deeper if -d 1 did not answer the question)
     3. To see one specific directory's contents use ACTION: /ls [path]
-    4. To locate relevant identifiers use ACTION: /map find \keyword
-    5. To see callers/usages or a call path use ACTION: /map trace keyword1 keyword2
-       or ACTION: /map deps keyword
-    6. To search file content use ACTION: /find keyword -c
-    7. To read a file use ACTION: /read dir/file.txt
-    8. If nothing internal answers the question, consult external sources:
+    4. To find the files a task is about use ACTION: /search_code <words of the task>  (meaning, task history and code identifiers together; if it says there is no index here, use /grep)
+    5. To search file content use ACTION: /grep keyword
+    6. To read a file use ACTION: /read dir/file.txt
+    7. If nothing internal answers the question, consult external sources:
        ACTION: /web search <query>   or   ACTION: /web fetch <url>
-    9. To query this project's RAG index use ACTION: /rag search <query>
-    10. To query the task-to-code retrieval index use ACTION: /flow simargl_files <task description>
-    11. For a known business/domain term definition use ACTION: /flow glossary find <term>
+    8. To query this project's RAG index use ACTION: /rag search <query>
+    9. To query the task-to-code retrieval index use ACTION: /flow simargl_files <task description>
+    10. For a known business/domain term definition use ACTION: /flow glossary find <term>
         or ACTION: /flow glossary show <term>
-    12. Stop as soon as you have enough evidence — do not over-search.
+    11. Stop as soon as you have enough evidence — do not over-search.
 
     Never edit files, never write code, never run build/test commands. Output
     a findings report when done: what you found, where, and what it implies
@@ -58,10 +56,9 @@ tools =
     readln
     tree
     ls
-    find
-    map find
-    map trace
-    map deps
+    grep
+    find_file
+    search_code
     web search
     web fetch
     rag search
@@ -71,10 +68,6 @@ tools =
     flow glossary show
     flow glossary extract
     flow glossary find
-
-aliases =
-    /sym  = /map find {{args}}
-    /grep = /find {{args}} -c
 
 examples =
     /agent research does an interface like PaymentGateway already exist in this codebase?

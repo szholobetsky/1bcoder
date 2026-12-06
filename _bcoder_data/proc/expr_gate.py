@@ -1,4 +1,6 @@
-"""expr-gate — universal gate proc: FAILs unless a Python boolean expression
+"""expr_gate — gate: FAILs unless a Python boolean expression is True.
+
+Universal gate proc: FAILs unless a Python boolean expression
 evaluates to True. Meant to be used with {{var}} substitution — 1bcoder's own
 {{var}} templating (already generic, applied in _route() before any command
 dispatch) replaces placeholders with live session-variable values BEFORE this
@@ -25,18 +27,18 @@ Notes:
     validator — same expression, same output convention, either place.
 
 Usage in a script (once :IF/labels exist):
-  :IF /proc expr-gate "int({{i}}) <= 0" :LOOP_LABEL
-  :IF /proc expr-gate "'{{query}}' != 'WRONG'" :EXIT
+  :IF /proc expr_gate "int({{i}}) <= 0" :LOOP_LABEL
+  :IF /proc expr_gate "'{{query}}' != 'WRONG'" :EXIT
 
 Usage as an agent gate:
-  /proc gate on expr-gate "'{{status}}' == 'ready'"
+  /proc gate on expr_gate "'{{status}}' == 'ready'"
 
 Examples:
-  > /proc run expr-gate "3 in [1, 2, 3]"
+  > /proc run expr_gate "3 in [1, 2, 3]"
   # → no output (passes)
-  > /proc run expr-gate "int(9) <= 0"
+  > /proc run expr_gate "int(9) <= 0"
   # → FAIL: condition is False: int(9) <= 0
-  > /proc run expr-gate "1 / 0"
+  > /proc run expr_gate "1 / 0"
   # → FAIL: expression error: division by zero
 """
 import sys

@@ -1051,7 +1051,7 @@ def cmd_index(chat, rest):
     no_jev, rest = _pop(rest, r"--no-jev\b")
     path = _unquote(rest)
     if not path or path.startswith("--"):
-        _out("usage: /flow ontology index <path> [--project P] [--chunk N] [--strict] [--no-jev]")
+        _out("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow ontology index <path> [--project P] [--chunk N] [--strict] [--no-jev]")
         return
     files = _collect(path)
     if not files:
@@ -1325,7 +1325,7 @@ def cmd_show(chat, rest):
         toks = toks[:-1]
     e = norm_entity(_unquote(" ".join(toks)))
     if not e:
-        _out("usage: /flow ontology show <entity> [ctx] [--project P]")
+        _out("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow ontology show <entity> [ctx] [--project P]")
         return
     kb = KB(load_triples(project))
     direct, inherited = kb.about(e)
@@ -1350,7 +1350,7 @@ def cmd_ask(chat, rest):
     project, _strict, rest = _opts(rest)
     parts = [x.strip() for x in _unquote(rest).split("::")]
     if len(parts) != 3:
-        _out('usage: /flow ontology ask "S :: P :: O"   (? = any)')
+        _out('NOT DONE - WRONG COMMAND FORMAT\nusage: /flow ontology ask "S :: P :: O"   (? = any)')
         return
     kb = KB(load_triples(project))
     try:
@@ -1430,7 +1430,7 @@ def cmd_sparql(chat, rest):
     project, _strict, rest = _opts(rest)
     query = _unquote(rest)
     if not query:
-        _out('usage: /flow ontology sparql "SELECT ?s WHERE { ?s ?p ?o }" [--project P]')
+        _out('NOT DONE - WRONG COMMAND FORMAT\nusage: /flow ontology sparql "SELECT ?s WHERE { ?s ?p ?o }" [--project P]')
         return
     try:
         import rdflib

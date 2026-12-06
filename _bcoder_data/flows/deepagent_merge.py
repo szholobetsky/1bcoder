@@ -188,7 +188,7 @@ def run(chat, args: str):
     """Merge one deepagent_md/spec/task plan tree into another, renumbering top-level ids to continue after the target's own — dry-run by default."""
     parsed = _parse_args(args)
     if not parsed:
-        print("usage: /flow deepagent_merge <source_plan> -> <target_plan> [--apply] [--delete-source]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow deepagent_merge <source_plan> -> <target_plan> [--apply] [--delete-source]")
         return
     source_name, target_name, do_apply, delete_source = parsed
 

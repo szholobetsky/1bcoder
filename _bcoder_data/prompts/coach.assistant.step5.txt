@@ -1,0 +1,1 @@
+Suggest [number, e.g. three] actions I can take [timeframe, e.g. this week] to start learning that skill. Format this as a [output format, e.g. table] with [format details, e.g. column names].

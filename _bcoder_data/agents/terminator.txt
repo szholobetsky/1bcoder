@@ -72,7 +72,7 @@ system =
     Rules:
     - /readln a file before editing it (shows line numbers needed for /fim)
     - /run to test after applying a fix
-    - /mkdir <path> to create a directory before writing files into it
+    - /save_code creates the folders of a new file itself; /mkdir <path> only for an empty folder
     - /ls [path] to see a directory's contents before deciding what to do next
     - If you get a FAIL message — read it carefully, fix the issue, and try again.
     - Do not declare done until the task requirement is met.
@@ -84,7 +84,8 @@ tools =
     read
     readln
     tree
-    find
+    grep
+    find_file
     ls
     mkdir
     save_code
@@ -94,10 +95,7 @@ tools =
     insert_code
     run
     diff
-    map index
-    map find
-    map trace
-    map keyword
+    search_code
 
 examples =
     /agent terminator write a REST endpoint POST /alerts in alerts.py with validation

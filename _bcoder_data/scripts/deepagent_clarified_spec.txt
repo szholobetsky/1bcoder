@@ -1,0 +1,23 @@
+# deepagent_clarified_spec — from a task to specs: the plan with its QUESTIONS, the customer's answers, the contract of the specs, the specs
+# When:  a new task in plain words; you will answer the plan's questions (what only the customer can decide)
+#        and you know the technologies / tests / project you want (the instruction).
+# Model: 7B for the plan and the specs (qwen2.5-coder:7b wrote Example's plans); one model for every step.
+# Steps: 1) /flow deepagent_tree_md {{TASK}} --question -- the plan (its own contract and facts), each node
+#           ending with QUESTIONS:
+#        2) /flow deepagent_clarify last -- proposed answers, you choose; ANSWER: written under each question
+#           in the plan itself (headless: only lists the open questions; answer later, then redo the specs)
+#        3) /flow deepagent_spec last --instruction ... -- the contract of the specs (one call, from the plan's
+#           contract, tree, answers, facts and your instruction; you read it), then every spec in one call
+#           (both contracts, both ontologies, its leaf's answers, HOW TO TEST:)
+# Usage:
+#   /script run deepagent_clarified_spec.txt TASK="a stock app for a small shop plan: one feature, the closed flow of that feature" INSTRUCTION=instruction.md
+#   1bcoder --scriptapply deepagent_clarified_spec.txt --param TASK="..." --param INSTRUCTION="Python 3, Flask, SQLite, pytest; a new project in C:\app"
+# TASK         the task; the plan's levels may end it as  plan: level 1, level 2  (commas between levels);
+#              keep double quotes out
+# INSTRUCTION  a file with your instruction (technologies, kinds of tests, a new project or an existing one,
+#              where it lies) -- or the text itself; keep double quotes out
+/param timeout 900
+/param think false
+/flow deepagent_tree_md {{TASK}} --question
+/flow deepagent_clarify last
+/flow deepagent_spec last --instruction "{{INSTRUCTION}}"

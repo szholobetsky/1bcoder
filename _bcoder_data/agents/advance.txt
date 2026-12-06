@@ -64,8 +64,8 @@ system =
     - /readln a file before editing it
     - /bkup save <file> before modifying important files
     - /run to test after applying a fix
-    - /mkdir <path> to create a directory before writing files into it — do not
-      rely on /run mkdir/md, which differs between Windows and Linux
+    - /save_code creates the folders of a new file itself; /mkdir <path> only for an empty
+      folder — do not rely on /run mkdir/md, which differs between Windows and Linux
     - /ls [path] to see a directory's contents before deciding what to do next
 
     Available tools:
@@ -84,10 +84,11 @@ tools =
     fimctx
     write
     tree
-    find
+    grep
+    find_file
     ls
     mkdir
-    map
+    search_code
 
 examples =
     /advance add input validation to the login endpoint in auth.py

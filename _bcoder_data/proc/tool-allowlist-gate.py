@@ -1,5 +1,7 @@
-"""tool-allowlist-gate — generic PASS/FAIL gate: reject any ACTION whose
-command is not on an explicit allow-list.
+"""tool-allowlist-gate — gate: rejects an ACTION whose command is not allowed.
+
+Generic PASS/FAIL gate: reject any ACTION whose command is not on an
+explicit allow-list.
 
 An agent file's `tools =` section is informational only — nothing in
 1bcoder's agent loop (_run_agent_loop / _agent_exec) checks a proposed
@@ -32,7 +34,7 @@ Output:
 import sys
 import re
 
-_ACTION_RE = re.compile(r'ACTION:\s*(/\S+(?:[ \t]+[^\n]+)?)', re.MULTILINE)
+_ACTION_RE = re.compile(r'(?i:ACTION):\s*(/\S+(?:[ \t]+[^\n]+)?)', re.MULTILINE)
 
 _DEFAULT_ALLOW = (
     "read,readln,tree,find,"

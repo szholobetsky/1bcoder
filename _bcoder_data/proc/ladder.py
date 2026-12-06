@@ -49,7 +49,7 @@ EXIT_ERR_RE = re.compile(r'\(exit code ([1-9]\d*)\)')
 # terminator wrote a fully correct Kivy app via ACTION: /save_code radar.py
 # (all task terms present in the code) and ladder still rejected it with
 # "Terms appeared only in model prose".
-_ACTION_LINE_RE = re.compile(r'ACTION:\s*(/\S+)')
+_ACTION_LINE_RE = re.compile(r'(?i:ACTION):\s*(/\S+)')
 _WRITE_VERBS = {"/save", "/save_code", "/patch", "/patch_code",
                 "/insert", "/insert_code", "/edit", "/edit_code", "/fim", "/fix"}
 

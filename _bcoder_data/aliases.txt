@@ -19,6 +19,8 @@
 /sim        = /run simargl {{args}}
 /svitovyd   = /run svitovyd {{args}}
 /svi        = /run svitovyd {{args}}
+/find_file   = /find {{args}} -f -i
+/drain       = /flow keep drain {{args}}
 
 /coder      = /agent coder {{args}}
 /terminator = /agent terminator {{args}}

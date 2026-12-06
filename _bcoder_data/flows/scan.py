@@ -291,7 +291,7 @@ def run(chat, args: str):
     # path: remaining arg (strip quotes)
     path = args.strip().strip("\"'")
     if not path:
-        print("usage: /flow scan <path> [--query 'text'] [--chunk N] [--summary M]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow scan <path> [--query 'text'] [--chunk N] [--summary M]")
         print("       [--rounds N] [--target N] [--ext a,b,c] [--all-ext]")
         return
 

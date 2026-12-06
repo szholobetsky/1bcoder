@@ -246,7 +246,7 @@ def run(chat, args: str):
         text = args
 
     if not text:
-        print("usage: /flow compress [--mode rules|model|hybrid] [--strip] <text | $ | file: path>")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow compress [--mode rules|model|hybrid] [--strip] <text | $ | file: path>")
         return
 
     print(f"[compress] input  : {text}")

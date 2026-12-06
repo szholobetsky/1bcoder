@@ -32,6 +32,11 @@ Core flags:
   --ctx N               main LLM context in K tokens (default 6)
   --max_parent_ctx N    chars of parent section to include (default 500)
   --profile name        /parallel profile — each worker expands one branch
+  --index-stop          stop right after index.md is written (check / edit it, then
+                        `resume <plan>`); with a console it asks [1] approve [2] edit
+                        [3] stop anyway (not in a script / with --yes)
+  --question            each node also ends with QUESTIONS: (what only the customer
+                        can decide), answered later by /flow deepagent_clarify
 
 Web research flags (applied per section before generation):
   --web [N]             DDG search, N pages per section (default 3)
@@ -208,6 +213,24 @@ Continue examples:
 import os as _os
 import re as _re
 
+
+
+def _load_agreement():
+    """The plan's agreement (_agreement.py beside this flow), one instance
+    per process so every deepagent flow shares its switch and budget."""
+    import sys as _sys
+    import importlib.util as _iu
+    if "_bcoder_agreement" in _sys.modules:
+        return _sys.modules["_bcoder_agreement"]
+    _p = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "_agreement.py")
+    _s = _iu.spec_from_file_location("_bcoder_agreement", _p)
+    _m = _iu.module_from_spec(_s)
+    _sys.modules["_bcoder_agreement"] = _m
+    _s.loader.exec_module(_m)
+    return _m
+
+_ag = _load_agreement()
+
 _DEFAULT_MAXDEPTH = 3
 
 # ── prompts ───────────────────────────────────────────────────────────────────
@@ -381,11 +404,12 @@ def _make_plan_dir(base: str) -> str:
         d = _os.path.join(base, f"plan{n}")
         if not _os.path.exists(d):
             _os.makedirs(d)
-            return d
+            return _ag.use(d)
         n += 1
 
 
 def _item_path(plan_dir: str, node_id: str) -> str:
+    _ag.use(plan_dir)
     return _os.path.join(plan_dir, f"item_{node_id}.md")
 
 
@@ -844,7 +868,8 @@ def _extract_parent_section(plan_dir: str, node_id: str, max_chars: int) -> str:
                 break
     if start is None:
         return ""
-    section = "".join(lines[start: end])
+    # the parent's own QUESTIONS (--question) are not the child's to repeat
+    section = _ag.strip_questions("".join(lines[start: end]))
     if max_chars > 0:
         section = section[:max_chars]
     return section.strip()
@@ -972,6 +997,7 @@ def _review_feedback_regen(chat, node_id, title, root_task, web_ctx, focus, aspe
     if not content:
         print("  [review] regeneration produced nothing -- keeping previous content")
         return None
+    content = _ag.record(_ag.dir_for(_os.path.dirname(filepath)), node_id, content)
     with open(filepath, "w", encoding="utf-8") as f:
         f.write(f"# {title}\n\n{content}")
     print(f"  -> {_os.path.basename(filepath)} regenerated ({len(content)} chars)")
@@ -1113,6 +1139,7 @@ def _expand(chat, node_id: str, title: str, root_task: str,
                         needs_manual_review = True
             live_index.add(node_id, content)
 
+        content = _ag.record(_ag.dir_for(_os.path.dirname(filepath)), node_id, content)
         with open(filepath, "w", encoding="utf-8") as f:
             f.write(f"# {title}\n\n{content}")
         stats["files"] += 1
@@ -1257,10 +1284,10 @@ def _build_prompt(title: str, root_task: str, web_ctx: str,
         return _PROMPT_WEB.format(title=title, root_task=root_task,
                                   focus_line=focus_line, aspects_block=aspects_block,
                                   ctx_block=ctx_block,
-                                  web_context=web_ctx) + parent_block + trailer_block
+                                  web_context=web_ctx) + parent_block + trailer_block + _ag.block_plan(title + " " + parent_ctx, root_task)
     return _PROMPT.format(title=title, root_task=root_task,
                           focus_line=focus_line, aspects_block=aspects_block,
-                          ctx_block=ctx_block) + parent_block + trailer_block
+                          ctx_block=ctx_block) + parent_block + trailer_block + _ag.block_plan(title + " " + parent_ctx, root_task)
 
 
 # ── BFS parallel expansion ────────────────────────────────────────────────────
@@ -1363,6 +1390,7 @@ def _expand_bfs(chat, root_sections: list, root_task: str, plan_dir: str,
                     print(f"  [skip] {node_id} — empty")
                 elif not skipped:
                     filepath = _item_path(plan_dir, node_id)
+                    content = _ag.record(_ag.dir_for(_os.path.dirname(filepath)), node_id, content)
                     with open(filepath, "w", encoding="utf-8") as f:
                         f.write(f"# {title}\n\n{content}")
                     stats["files"] += 1
@@ -1713,7 +1741,7 @@ def _compose_hypertext(plan_dir: str, mode: str, show_title: bool = False):
 # ── main ──────────────────────────────────────────────────────────────────────
 
 def run(chat, args: str):
-    args = args.strip()
+    args = _ag.configure(args.strip(), chat)
 
     if args.startswith("compose"):
         rest  = args[7:].strip()
@@ -1735,7 +1763,7 @@ def run(chat, args: str):
 
         parts = rest.split()
         if not parts:
-            print("usage: /flow deepagent_tree compose <plan_dir> [output.md] [--mode flat|linked|html]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow deepagent_tree compose <plan_dir> [output.md] [--mode flat|linked|html]")
             return
         show_plan  = "--plan" in rest
         rest_clean = rest.replace("--plan", "").strip()
@@ -1743,7 +1771,7 @@ def run(chat, args: str):
 
         plan_name = parts[0] if parts else ""
         if not plan_name or plan_name.startswith("--"):
-            print("usage: /flow deepagent_tree compose <plan_dir> [--mode flat|linked|html] [--plan] [--ref all|distinct]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow deepagent_tree compose <plan_dir> [--mode flat|linked|html] [--plan] [--ref all|distinct]")
             return
         base = _os.path.join(_os.getcwd(), ".1bcoder", "planMD")
         plan_dir = plan_name if _os.path.isabs(plan_name) else _os.path.join(base, plan_name)
@@ -1785,7 +1813,7 @@ def run(chat, args: str):
             rest = _re.sub(r'--review\b', '', rest).strip()
         parts = rest.split()
         if len(parts) < 2:
-            print("usage: /flow deepagent_tree redo <plan_dir> <node_id> [--review]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow deepagent_tree redo <plan_dir> <node_id> [--review]")
             return
         plan_name, node_id = parts[0], parts[1]
 
@@ -1904,7 +1932,7 @@ def run(chat, args: str):
             rest = _re.sub(r'--review\b', '', rest).strip()
         plan_name = rest
         if not plan_name:
-            print("usage: /flow deepagent_tree resume <plan_dir> [--review]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow deepagent_tree resume <plan_dir> [--review]")
             return
         base = _os.path.join(_os.getcwd(), ".1bcoder", "planMD")
         plan_dir = plan_name if _os.path.isabs(plan_name) else _os.path.join(base, plan_name)
@@ -1953,10 +1981,16 @@ def run(chat, args: str):
                 if not index_content:
                     print("[deepagent_tree] failed to generate index — stopping")
                     return
+                index_content = _ag.record(_ag.dir_for(_os.path.dirname(index_path)), "index", index_content)
                 with open(index_path, "w", encoding="utf-8") as f:
                     f.write(f"# {task}\n\n{index_content}")
                 stats["files"] += 1
                 print(f"  -> index.md ({len(index_content)} chars)")
+                # a person sees the root before anything grows from it (_agreement.check_index)
+                checked = _ag.check_index(index_path, index_content, "deepagent_tree", plan_dir)
+                if checked is None:
+                    return
+                index_content = checked
 
             top = _parse_sections(index_content)
             if not top:
@@ -1997,7 +2031,7 @@ def run(chat, args: str):
         new_aspects = [l.strip() for l in list_m.group(1).split(',') if l.strip()] if list_m else []
         plan_name = rest[:anchor].strip()
         if not plan_name or not new_labels:
-            print("usage: /flow deepagent_tree continue <plan_dir> plan: <new level label>[, ...] [list: a1,a2]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow deepagent_tree continue <plan_dir> plan: <new level label>[, ...] [list: a1,a2]")
             return
 
         base = _os.path.join(_os.getcwd(), ".1bcoder", "planMD")
@@ -2275,7 +2309,7 @@ def run(chat, args: str):
             return
 
     if not task:
-        print("usage: /flow deepagent_tree <task> [--web] [--maxdepth N] [--file task.txt]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow deepagent_tree <task> [--web] [--maxdepth N] [--file task.txt]")
         print("       /flow deepagent_tree compose <plan_dir> [output.md]")
         print('  e.g. /flow deepagent_tree "heat equation as Cauchy problem in Java" --web --maxdepth 3')
         print('  e.g. /flow deepagent_tree --file task.txt --maxdepth 2')
@@ -2372,10 +2406,16 @@ def run(chat, args: str):
                 print("[deepagent_tree] failed to generate index — stopping")
                 chat.params = saved
                 return
+            index_content = _ag.record(_ag.dir_for(_os.path.dirname(index_path)), "index", index_content)
             with open(index_path, "w", encoding="utf-8") as f:
                 f.write(f"# {task}\n\n{index_content}")
             stats["files"] += 1
             print(f"  -> index.md ({len(index_content)} chars)")
+            # a person sees the root before anything grows from it (_agreement.check_index)
+            checked = _ag.check_index(index_path, index_content, "deepagent_tree", plan_dir)
+            if checked is None:
+                return
+            index_content = checked
 
         top = _parse_sections(index_content)
         if not top:

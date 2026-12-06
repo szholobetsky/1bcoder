@@ -1,0 +1,24 @@
+# pseudo_files -- deepagent_pseudo, the second of two calls per spec: what this spec adds or changes in
+# its files (named in the first call, pseudo_plan.txt) -- the idea, in words mixed with code, to be
+# understood, not compiled. Python writes each file's answer under "## spec <id>" in that file (a new
+# file starts with it). A copy in .1bcoder/deepagent_tdd/ or ~/.1bcoder/deepagent_tdd/ wins.
+Write the idea of this one spec in its files, listed above: what each file is for, its constants, every function or method with its signature (name, inputs with their types, the result), what it does step by step, and which file and function it calls. Words and code mixed as you see fit -- it is read by people and models, it does not have to run. A page, a template, a style or a config file: its parts and what each one does.
+
+For a file already there (shown above): write ONLY what this spec adds or changes in it -- a new definition, or a changed one written again whole; do not copy what stays as it is. A new file: everything this spec puts in it. Every step this spec asks for must be in your answer. A file of the existing project is only read. Keep to the contracts above: their names, folders and technologies.
+
+Answer in exactly this form: for each file, a line "== <its path>" and under it what this spec adds to that file. The shape of such an answer (the names are only placeholders -- use this project's own):
+
+== folder1/folder1.1/my_file1.1.1.py
+What this file is for, in one line.
+CONSTANT_1 = 10
+function_1(input_1: Type1, input_2: Type2) -> Result1
+  What function_1 does.
+  1. if input_2 is empty -> fail "input_2 is required"
+  2. calls folder1/my_file1.2.py: function_2(input_1)
+  3. return a Result1 made of input_1 and the answer of function_2
+
+== folder1/my_page1.html
+What this page shows, in one line.
+<form: submit -> POST /path_1 -> folder1/folder1.1/my_file1.1.1.py: function_1>
+  field input_1, field input_2, button "Send"
+</form>

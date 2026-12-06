@@ -1,0 +1,8 @@
+# how — deepagent_skeleton structure: asked only when the structure is missing and
+# structure.txt's answer had no HOW: (small models often stop after STUB).
+# Placeholders: {lang} {task} {root}
+A person must create a new, empty {lang} project in the folder "{root}" for:
+{task}
+
+List the numbered steps: the generator, website or IDE wizard to use, the options to
+choose, and the exact commands. Only the steps, at most 8, nothing else.

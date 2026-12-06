@@ -22,7 +22,7 @@ system =
     ACTION: /var get
 
     Then look for .var files in the project — these contain ready-made key=value pairs:
-    ACTION: /find . -f --ext var
+    ACTION: /find_file \.var$
 
     For each .var file found, read ONLY the first line to see its description (cheap — no context waste):
     ACTION: /read <filename.var> 1-1
@@ -32,10 +32,10 @@ system =
     ACTION: /var load <filename.var>
 
     To search for a specific variable name across all .var files:
-    ACTION: /find <var_name> --ext var
+    ACTION: /grep <var_name> --include=*.var
 
     For any variables still NaN after loading .var files, research the project:
-    Use /find, /read to locate config files, .env, settings, or code.
+    Use /grep, /find_file, /read to locate config files, .env, settings, or code.
 
     For each variable you find, write:
     ACTION: /var set <name> =<value>
@@ -56,7 +56,8 @@ tools =
     var load
     read
     tree
-    find
+    grep
+    find_file
 
 examples =
     /fill

@@ -53,7 +53,7 @@ def run(chat, args: str):
     else:
         traceback_text = chat._last_output
         if not traceback_text:
-            print("usage: /flow py_error_trace [-f <file>]  (or run a command first with /run)")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow py_error_trace [-f <file>]  (or run a command first with /run)")
             return
         print(f"[py_error_trace] using last /run output as traceback")
 

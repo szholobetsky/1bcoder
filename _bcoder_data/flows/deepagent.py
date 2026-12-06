@@ -231,7 +231,7 @@ def run(chat, args: str):
     output_file = file_m.group(1) if file_m else 'deepplan.md'
 
     if not task:
-        print('usage: /deepagent <task> plan: l1, l2, l3 [list: lens1, lens2] [file: output.md]')
+        print('NOT DONE - WRONG COMMAND FORMAT\nusage: /deepagent <task> plan: l1, l2, l3 [list: lens1, lens2] [file: output.md]')
         return
 
     print(f'[deepagent] target : {task}')

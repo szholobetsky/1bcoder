@@ -1,0 +1,1 @@
+I like [your favorite hook from the previous step]. Using that, draft an opening paragraph for my presentation. Generate [number] options that range in tone from [one tone, e.g. casual] to [another tone, e.g. professional].

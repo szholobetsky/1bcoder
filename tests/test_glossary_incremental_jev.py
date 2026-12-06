@@ -9,6 +9,7 @@ _P = os.path.join(os.path.dirname(os.path.dirname(__file__)), "_bcoder_data", "f
 _spec = importlib.util.spec_from_file_location("glossary_flow_incr", _P)
 gl = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gl)
+gl._JEV_MIN_SEEN = 1          # these tests judge every new term at once; --jev-min-seen has its own tests below
 
 
 class _Chat:
@@ -373,3 +374,104 @@ def test_contents_md_and_html_link_terms_and_sources(tmp_path, monkeypatch):
     assert '<a class="src" href="../../../docs/a.md">docs/a.md:1</a>' in page   # definition source and SEEN
     assert "<h2>Seen in</h2>" in page
     assert "a thing of the text." in (tmp_path / ".1bcoder" / "glossary" / "t" / "glossary.html").read_text(encoding="utf-8")
+
+
+def test_jev_min_seen_asks_a_term_when_it_comes_up_again_and_rule_noise_is_not_asked(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    fake = _Jev()
+    monkeypatch.setattr(gl, "_jev_module", lambda: fake)
+    (tmp_path / "a.md").write_text("Gate and Once and SONAR-12006 and V2.", encoding="utf-8")
+    (tmp_path / "b.md").write_text("Gate again.", encoding="utf-8")
+    chat = _Chat()
+    asked = lambda: [q["instructions"] for r in fake.requests for q in r.values() if q["type"] == "choice"]
+    gl._cmd_index(chat, f"{tmp_path / 'a.md'} --project t --terms-only --jev --jev-min-seen 2")
+    assert asked() == []                                              # each seen once: nobody asked yet
+    assert gl.term_kind(gl._read_term_file("t", "sonar-12006")) == "noise"   # a task key: by rule
+    assert gl.term_kind(gl._read_term_file("t", "v2")) == "noise"            # a version: by rule
+    assert gl.term_kind(gl._read_term_file("t", "gate")) is None
+    gl._cmd_index(chat, f"{tmp_path / 'b.md'} --project t --terms-only --jev --jev-min-seen 2")
+    assert asked() == ['In this text, what is "Gate"?']               # seen twice now: asked once
+    assert gl.term_kind(gl._read_term_file("t", "gate")) == "domain"
+    assert gl.term_kind(gl._read_term_file("t", "once")) is None
+    assert gl._JEV_STATS["kind_domain"] == 1
+
+
+class _FailingChat(_Chat):
+    """The host answers 404 for the model: _stream_chat prints the error, returns "" and sets last_error."""
+    def _stream_chat(self, msgs):
+        self.calls += 1
+        self.last_error = "404 Client Error: Not Found for url: http://h:11434/api/chat"
+        return ""
+
+
+def test_a_file_read_with_failed_model_calls_is_not_marked_read(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "docs"
+    d.mkdir()
+    for n in ("a", "b", "c", "d", "e"):
+        (d / f"{n}.md").write_text("Gate.", encoding="utf-8")
+    chat = _FailingChat()
+    gl._cmd_index(chat, "docs --project t --terms-only")
+    out = capsys.readouterr().out
+    assert chat.calls == 3                                            # three failures in a row stop the run
+    assert "3 model calls failed in a row" in out and "404" in out
+    assert gl._load_manifest("t")["files"] == {}                      # nothing marked read
+    chat = _Chat()                                                    # the model is there now
+    gl._cmd_index(chat, "docs --project t --terms-only")
+    assert chat.calls == 5 and len(gl._load_manifest("t")["files"]) == 5
+
+
+def test_one_failed_call_leaves_only_its_file_for_the_next_run(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "docs"
+    d.mkdir()
+    for n in ("a", "b", "c"):
+        (d / f"{n}.md").write_text("Gate.", encoding="utf-8")
+
+    class Once(_Chat):
+        def _stream_chat(self, msgs):
+            self.last_error = "read timed out" if self.calls == 1 else ""
+            if self.calls == 1:
+                self.calls += 1
+                return ""
+            return super()._stream_chat(msgs)
+
+    gl._cmd_index(Once(), "docs --project t --terms-only")
+    assert set(gl._load_manifest("t")["files"]) == {"docs/a.md", "docs/c.md"}
+
+
+def test_a_looping_reply_gives_each_fact_once():
+    loop = "\n".join(["- The rule's policy is defined as \"upper\".", "- The rule  is part of the config."] * 40)
+    assert gl._extract_facts_marker(loop + "\n- the RULE is part of the config.") == \
+        ["The rule's policy is defined as \"upper\".", "The rule  is part of the config."]
+
+
+def test_each_call_is_capped_unless_the_person_set_a_cap(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.md").write_text("Gate.", encoding="utf-8")
+
+    class Capped(_Chat):
+        provider = "ollama"
+
+        def __init__(self, params):
+            super().__init__()
+            self.params, self.seen = params, []
+
+        def _stream_chat(self, msgs):
+            self.seen.append((msgs[0]["content"][:30], dict(self.params)))
+            return super()._stream_chat(msgs)
+
+    chat = Capped({"temperature": 0.3})
+    gl._cmd_index(chat, f"{tmp_path / 'a.md'} --project t")
+    caps = [p.get("num_predict") for _, p in chat.seen]
+    assert caps == [gl._REPLY_TOKENS["terms"], gl._REPLY_TOKENS["definition"], gl._REPLY_TOKENS["facts"]]
+    assert chat.params == {"temperature": 0.3}                       # left as it was
+
+    chat = Capped({"num_predict": 2000})                              # the person's own cap wins
+    gl._cmd_index(chat, f"{tmp_path / 'a.md'} --project t2")
+    assert {p["num_predict"] for _, p in chat.seen} == {2000}
+
+    chat = Capped({})
+    chat.provider = "openai"                                          # OpenAI-compatible: max_tokens
+    gl._cmd_index(chat, f"{tmp_path / 'a.md'} --project t3")
+    assert chat.seen[0][1] == {"max_tokens": gl._REPLY_TOKENS["terms"]}

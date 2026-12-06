@@ -62,7 +62,7 @@ def run(chat, args: str):
 
     query = args.strip().strip("\"'")
     if not query:
-        print("usage: /flow webanalys <query> [-n N] [--fix top:N,mid:N] [--scan N]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow webanalys <query> [-n N] [--fix top:N,mid:N] [--scan N]")
         return
 
     print(f"[webanalys] query: {query}")

@@ -1156,7 +1156,7 @@ def run(chat, args: str):
             rest = (rest[:m.start()] + rest[m.end():]).strip()
         code_dir = rest.strip()
         if not code_dir:
-            print("usage: /flow deepagent_code join <code_dir> [--lang py]")
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow deepagent_code join <code_dir> [--lang py]")
             return
         base = _os.path.join(_os.getcwd(), ".1bcoder", "code")
         if not _os.path.isabs(code_dir):
@@ -1240,7 +1240,7 @@ def run(chat, args: str):
             print(f"[error] file not found: {task_file}")
             return
     if not root_task:
-        print("usage: /flow deepagent_code \"task description\" --lang py [--depth 2] [--profile name] [--join]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow deepagent_code \"task description\" --lang py [--depth 2] [--profile name] [--join]")
         return
 
     if lang not in LANGS:

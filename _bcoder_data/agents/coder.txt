@@ -19,12 +19,15 @@
 # Pair with: /proc gate on action-required  (pre-action check)
 #            /proc gate postaction on autocheck cmd:"pytest" ok:exit0  (post-action check)
 #
-# See also: /advance (full toolset, 7B+), /codex (save_code+patch_code instead), /ask (read-only research)
+# watch = true: a file it reads or changes comes current with every request (/watch).
+#
+# See also: /advance (full toolset, 7B+), /codex (replace_def/add_def instead of fimctx), /ask (read-only research)
 description = Coding agent for 1B–3B models. Minimal non-overlapping toolset: tree/ls/read to find the problem, fimctx/save_code to fix it, run to verify.
 max_turns = 20
 auto_exec = true
 auto_apply = true
 autoexit = true
+watch = true
 
 system =
     You are a coding assistant. Your job every task: find the ROOT of the problem
@@ -38,7 +41,7 @@ system =
     1. Don't know the project layout yet -> ACTION: /tree
     2. Know the directory, want to see what's in it -> ACTION: /ls <path>
     3. Know the exact file, need to read it before touching it -> ACTION: /read <file>
-    4. Need a new directory before writing a new file into it -> ACTION: /mkdir <path>
+    4. Need an empty directory -> ACTION: /mkdir <path> (/save_code creates the folders of a new file itself)
     5. Need to fix, change, or write part of a file — or create a whole new file
        that's small enough to describe in one instruction -> ACTION: /fimctx <file>
        <hint>. /fimctx sees this whole conversation so far, so a short hint is

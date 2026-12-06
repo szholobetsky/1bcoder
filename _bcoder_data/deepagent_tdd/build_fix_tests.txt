@@ -1,0 +1,11 @@
+# build_fix_tests -- deepagent_build --fix N when the test command could not even run the tests (an
+# error, not a failed test: a test file that does not import, a bad file name): the tests are fixed,
+# the code stays. A copy in .1bcoder/deepagent_tdd/ or ~/.1bcoder/deepagent_tdd/ wins.
+The tests above could not even run: read their output and fix the TESTS -- their file names, their imports, their setup -- the code is not changed. Keep what each test checks.
+
+Answer in exactly this form: for each test file, a line "== <its path>" and under it the whole fixed file in one code block (a test file under a new name replaces the old one). The shape of such an answer (the names are only placeholders -- use this project's own):
+
+== tests/test_file_1.py
+```
+the whole fixed test file
+```

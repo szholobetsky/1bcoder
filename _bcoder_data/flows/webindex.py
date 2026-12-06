@@ -46,7 +46,7 @@ def run(chat, args: str):
 
     url = args.strip().strip("\"'")
     if not url or not url.startswith("http"):
-        print("usage: /flow webindex <url> --project <name> --path <dir> [--depth N] [--pages N]")
+        print("NOT DONE - WRONG COMMAND FORMAT\nusage: /flow webindex <url> --project <name> --path <dir> [--depth N] [--pages N]")
         return
     if not project:
         # derive project name from domain

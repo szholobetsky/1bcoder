@@ -23,7 +23,7 @@ def run(chat, args: str):
         args = (args[:m.start()] + args[m.end():]).strip()
     task = args.strip()
     if not task:
-        print('usage: /flow simargl_files <task description> [-n N]')
+        print('NOT DONE - WRONG COMMAND FORMAT\nusage: /flow simargl_files <task description> [-n N]')
         return
 
     print(f"[simargl_files] querying simargl for: {task}")

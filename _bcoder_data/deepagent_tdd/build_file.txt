@@ -1,0 +1,12 @@
+# build_file — the second, separate question of deepagent_skeleton structure.
+# Asked apart from structure.txt on purpose: a small model may answer "no structure
+# needed" for Android; naming the build file of a standard project is an easier,
+# factual question, and a named file that is absent stops the run too.
+# Placeholders: {lang}
+Can a standard {lang} project compile and run its unit tests WITHOUT a build or
+manifest file (such as pom.xml, build.gradle.kts, package.json, Package.swift,
+Cargo.toml, *.csproj, pyproject.toml)?
+
+Answer EXACTLY in this form:
+BUILD_REQUIRED: yes | no
+BUILD_FILE: <the file name of that build / manifest file, or "none">

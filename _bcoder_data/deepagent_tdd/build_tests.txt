@@ -1,0 +1,11 @@
+# build_tests -- deepagent_build, the second of two calls per spec: the automated tests of this spec,
+# from its ACCEPTANCE CRITERIA and HOW TO TEST, against the code shown. A copy in
+# .1bcoder/deepagent_tdd/ or ~/.1bcoder/deepagent_tdd/ wins.
+Write the automated tests of this one spec: one test for each acceptance criterion and each test of its HOW TO TEST, the failures too, each checking the exact result the spec names. The tests use the code above as it is -- its real names -- and the test tools of the contract above; they do not change the code and do not need any service that is not running. Each test sets up what it needs itself (its own data, its own empty database file).
+
+Answer in exactly this form: for each test file, a line "== <its path>" and under it the whole file in one code block. The shape of such an answer (the names are only placeholders -- use this project's own):
+
+== tests/test_file_1.py
+```
+the whole test file
+```
