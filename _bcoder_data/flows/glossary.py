@@ -11,7 +11,7 @@ Self-contained (stdlib only) for the core index/show/extract/find/relink
 pipeline — see concepts/GLOSSARY.md for the full design rationale (Karpathy
 llm-wiki inspiration, why code needs a think-step, why --unique is pure
 Python not an LLM continuation trick). --synonyms is the one deliberate
-exception: an opt-in flag that needs radogast[embed] (soft dependency,
+exception: an opt-in flag that needs radogast with embeddings (soft dependency,
 try/except ImportError, same pattern as simargl in deepagent_md.py's
 _rag_research) — everything else works with zero extra installs.
 
@@ -52,11 +52,14 @@ index flags:
                      DEFINITION:+FACTS: CONTENT (not name -- that's what
                      --crosslink covers) and write SYNONYM: on clusters the
                      user confirms interactively. Never auto-merges term
-                     files. Needs radogast[embed] (soft dependency, skipped
-                     with a message if not installed). Also available on
+                     files. Needs radogast and embeddings: radogast[embed]
+                     (bge-small), else an Ollama embedding model (soft
+                     dependency, skipped with a message if neither). Also available on
                      `relink` (see below). Run once at the end against the
                      FULL term list, same reason as --crosslink.
-  --synonym-threshold N   cosine similarity threshold for --synonyms (default 0.85)
+  --synonym-threshold N   cosine similarity threshold for --synonyms (default 0.85 -
+                     a first guess, not measured; another embedding model
+                     spreads its similarities differently)
   --all             read every file again (forgetting what it gave before), not only new and
                      changed ones — see "incremental" below
   --prune           also forget the files of <path> that no longer exist
@@ -889,8 +892,9 @@ def _relink_project(project: str) -> int:
     return updated
 
 
-_SYNONYM_THRESHOLD_DEFAULT = 0.85
-_SYNONYM_MODEL = "BAAI/bge-small-en-v1.5"
+_SYNONYM_THRESHOLD_DEFAULT = 0.85    # a first guess, never measured
+# radogast's "auto": bge-small with radogast[embed], else an Ollama embedding model (granite first)
+_SYNONYM_MODEL = "auto"
 
 
 def _synonym_project(project: str, threshold: float = _SYNONYM_THRESHOLD_DEFAULT) -> int:
@@ -915,7 +919,7 @@ def _synonym_project(project: str, threshold: float = _SYNONYM_THRESHOLD_DEFAULT
         from radogast.metrics.similarity import similarity_matrix, cluster_by_threshold
     except ImportError:
         print("[glossary --synonyms] radogast not installed -- skipped "
-              "(pip install radogast[embed])")
+              "(pip install radogast; embeddings from radogast[embed] or an Ollama embedding model)")
         return 0
 
     terms = _load_terms(project)
@@ -925,7 +929,8 @@ def _synonym_project(project: str, threshold: float = _SYNONYM_THRESHOLD_DEFAULT
     texts = ["\n".join(term_data[t]["definitions"] + term_data[t]["facts"]) or t for t in terms]
     vecs = embed(texts, _SYNONYM_MODEL, show_progress=True)
     if vecs is None:
-        print("[glossary --synonyms] embeddings unavailable -- skipped")
+        print("[glossary --synonyms] embeddings unavailable -- skipped (pip install \"radogast[embed]\", "
+              "or ollama pull granite-embedding:30m)")
         return 0
 
     # cluster_by_threshold excludes dot-notation ancestor/descendant pairs
