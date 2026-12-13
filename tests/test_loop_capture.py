@@ -112,6 +112,30 @@ def test_visual_injects_only_on_yes(cli, tmp_path, monkeypatch, answer, appended
     assert cli._last_output == "опис"
 
 
+class _Resp:
+    def __init__(self, data):
+        self._data = data
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self._data
+
+
+@pytest.mark.parametrize("caps, hint", [(["completion", "vision"], "/view"),
+                                        (["completion"], "/visual setup first")])
+def test_visual_not_set_points_to_view_or_setup(cli, monkeypatch, capsys, caps, hint):
+    cli.base_url, cli.provider, cli.model = "http://h:11434", "ollama", "m3"
+    monkeypatch.setattr(chat.requests, "post",
+                        lambda url, json=None, timeout=None: _Resp({"capabilities": caps}))
+    monkeypatch.setattr(chat.CoderCLI, "_visual_load_cfg", lambda self: {})
+    for cmd in ("/visual explain x.png", "/visual status"):
+        cli._cmd_visual(cmd)
+        assert hint in capsys.readouterr().out
+    assert cli.messages == []
+
+
 # ── _cmd_loop end-to-end (fake model) ─────────────────────────────────────────
 
 def test_loop_llm_out_resume_sig_and_fresh(cli, tmp_path, monkeypatch, capsys):

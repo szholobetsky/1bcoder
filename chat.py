@@ -2022,6 +2022,7 @@ Multi-line input (the prompt, scripts, commands):
 
 /visual setup host:<url> model:<name> [timeout:<s>] [profile:<name>]
     Configure a dedicated vision model (separate from the main model).
+    Not needed when the main model reads images — /view gives it the image.
     Config stored globally in ~/.1bcoder/visual.json — persists across sessions.
 /visual status
     Show current vision model configuration.
@@ -10550,12 +10551,43 @@ advanced_tools =
         with open(self._VISUAL_CFG, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
 
+    def _current_model_sees(self) -> bool:
+        """Does the main model read images? Ollama: /api/show `capabilities` holds
+        "vision"; LM Studio: /api/v0/models `type: vlm`; anything else -> False."""
+        base = getattr(self, "base_url", "") or ""
+        model = getattr(self, "model", "") or ""
+        provider = getattr(self, "provider", "") or ""
+        if not base or not model:
+            return False
+        try:
+            if provider == "ollama":
+                r = requests.post(f"{base}/api/show", json={"model": model}, timeout=5)
+                r.raise_for_status()
+                caps = r.json().get("capabilities")
+                return isinstance(caps, list) and "vision" in caps
+            if provider == "openai":
+                r = requests.get(f"{base}/api/v0/models", timeout=5)
+                r.raise_for_status()
+                return any(m.get("id") == model and m.get("type") == "vlm"
+                           for m in r.json().get("data", []))
+        except Exception:
+            pass
+        return False
+
+    def _visual_not_set_msg(self) -> str:
+        """What to say when /visual has no model of its own: a main model that reads
+        images needs no setup — /view gives it the image."""
+        if self._current_model_sees():
+            return (f"visual model not configured — the current model ({self.model}) reads "
+                    f"images: use /view <image> [prompt]; /visual setup only for a separate model")
+        return "visual model not configured — run /visual setup first"
+
     def _visual_run(self, b64_image: str, prompt: str) -> str:
         """Send image + prompt to the configured vision model. Returns text description."""
         import urllib.request as _ur, json as _j
         cfg = self._visual_load_cfg()
         if not cfg:
-            raise RuntimeError("visual model not configured — run /visual setup first")
+            raise RuntimeError(self._visual_not_set_msg())
         host  = cfg.get("host",  "localhost:11434")
         model = cfg.get("model", "moondream:v2")
         timeout = int(cfg.get("timeout", 120))
@@ -10598,7 +10630,7 @@ advanced_tools =
         if sub == "status":
             cfg = self._visual_load_cfg()
             if not cfg:
-                print("[visual] not configured — run /visual setup first")
+                print(f"[visual] {self._visual_not_set_msg()}")
                 return
             print(f"  host    : {cfg.get('host',  'localhost:11434')}")
             print(f"  model   : {cfg.get('model', 'moondream:v2')}")
@@ -10633,6 +10665,9 @@ advanced_tools =
             return
 
         if sub == "explain":
+            if not self._visual_load_cfg():
+                print(f"[visual] {self._visual_not_set_msg()}")
+                return
             auto_inject = self._auto_apply or "-y" in parts
             tokens = [t for t in parts[2:] if t != "-y"]
             IMG_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
