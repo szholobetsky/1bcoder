@@ -137,8 +137,8 @@ def test_an_article_the_query_names_comes_first(tmp_path):
     assert [a["title"] for a in arts if a["name"] == "s"] == ["run the glossary twice"]
 
 
-def test_search_code_cleans_the_words_and_calls_simargl_without_a_shell(monkeypatch, tmp_path):
-    """/search_code = simargl triangulate on this folder; quotes and -flags a model adds are
+def test_search_code_cleans_the_words_and_calls_magura_without_a_shell(monkeypatch, tmp_path):
+    """/search_code = magura consensus on this folder; quotes and -flags a model adds are
     dropped, the words go as one argument (an alias put them into a shell line and broke it)."""
     import shutil
     import subprocess
@@ -150,14 +150,14 @@ def test_search_code_cleans_the_words_and_calls_simargl_without_a_shell(monkeypa
     class R:
         stdout, stderr, returncode = "Files for the task — svitovyd (1 of 3 tools, fused):\n  1. a.py", "", 0
 
-    (tmp_path / ".gamayun").mkdir()                                  # an index here: triangulate
+    (tmp_path / ".gamayun").mkdir()                                  # an index here: magura consensus
     monkeypatch.setattr(chat, "WORKDIR", str(tmp_path))
     monkeypatch.setattr(shutil, "which", lambda name: name)           # magura installed: it answers
     monkeypatch.setattr(subprocess, "run", lambda args, **kw: calls.append(args) or R())
     c = object.__new__(chat.CoderCLI)
     c.messages, c._last_output, c._in_agent = [], "", True
     c._cmd_search_code('/search_code "dbt templater" -c')
-    assert calls == [["magura", "triangulate", "dbt templater"]]
+    assert calls == [["magura", "consensus", "dbt templater"]]
     assert "1. a.py" in c._last_output and c.messages == []        # an agent takes it from the output
     for tools in (chat.DEFAULT_AGENT_TOOLS_ASK, chat.DEFAULT_AGENT_TOOLS_ADVANCED):
         assert "search_code" in tools and not any(t.startswith("map") for t in tools)

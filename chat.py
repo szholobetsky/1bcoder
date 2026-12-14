@@ -1492,10 +1492,10 @@ Commands
 
 /search_code <task text>
     Find the files a task is about: a ranked list of files, each with why it was found.
-    How: magura triangulate on this folder — meaning (.simargl task index),
+    How: magura consensus on this folder — meaning (.simargl task index),
     task history (.gamayun), code identifiers (.svitovyd map), the glossary and the project's own words
     (.boyan), fused; each file with how many of the sources found it and why. Uses whichever this folder
-    has; with none of them (or neither magura nor simargl installed) it searches 1bcoder's own code map
+    has; with none of them (or magura not installed) it searches 1bcoder's own code map
     instead, building it once (/map index): words → code identifiers → the files defining them. Quotes
     and -flags in the words are dropped; magura gets them as one argument, without a shell.
     e.g.  /search_code dbt templater fails on ephemeral models
@@ -7485,11 +7485,10 @@ advanced_tools =
                 _ok(f"[tree] injected into context ({len(plain_lines)} lines)")
 
     # ── /search_code ───────────────────────────────────────────────────────────
-    # magura triangulate on this folder: meaning + task history + code identifiers + glossary + boyan
-    # (simargl triangulate forwards to it too: the fallback when only simargl is installed).
+    # magura consensus on this folder: meaning + task history + code identifiers + glossary + boyan.
     # A command, not an alias: models write it with quotes ("/search_code "a b"") and
     # flags copied from other commands (-c); a text alias put them into a shell line and
-    # broke it. Here the words go to simargl as one argument, without a shell.
+    # broke it. Here the words go to magura as one argument, without a shell.
 
     _SEARCH_CODE_TIMEOUT = 300
 
@@ -7507,19 +7506,19 @@ advanced_tools =
             print("NOT DONE - WRONG COMMAND FORMAT\nusage: /search_code <words of the task>")
             return
         import shutil
-        exe = shutil.which("magura") or shutil.which("simargl")   # the fusion lives in magura
+        exe = shutil.which("magura")
         has_index = any(os.path.exists(os.path.join(WORKDIR, p))
                         for p in (".simargl", ".gamayun", ".svitovyd", ".boyan"))   # .<tool>/<name>/
         out = None
         if exe and has_index:
             try:
-                p = subprocess.run([exe, "triangulate", query], capture_output=True, encoding="utf-8",
+                p = subprocess.run([exe, "consensus", query], capture_output=True, encoding="utf-8",
                                    errors="replace", timeout=self._SEARCH_CODE_TIMEOUT, cwd=WORKDIR)
                 if p.returncode == 0:
                     out = ((p.stdout or "") + (p.stderr or "")).strip() or "(no output)"
             except subprocess.TimeoutExpired:
                 pass
-        if out is None:                            # no magura / simargl, no index here, or it failed: the own map
+        if out is None:                            # no magura, no index here, or it failed: the own map
             out = self._search_code_map(query)
         print(out)
         self._last_output = out

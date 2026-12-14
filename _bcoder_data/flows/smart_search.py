@@ -49,12 +49,12 @@ def _exists(root, rel):
     return os.path.isfile(os.path.join(root, rel))
 
 
-def triangulate_lists(task, root, top=20):
-    """Each tool's own ranked list (magura triangulate --format json; simargl's forwards to it): {tool: [files]}."""
+def consensus_lists(task, root, top=20):
+    """Each tool's own ranked list (magura consensus --format json): {tool: [files]}."""
     data = None
-    for exe in ("magura", "simargl"):
+    for exe in ("magura",):
         try:
-            p = subprocess.run([exe, "triangulate", task, "--top-n", str(top), "--format", "json"], cwd=root,
+            p = subprocess.run([exe, "consensus", task, "--top-n", str(top), "--format", "json"], cwd=root,
                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
             data = json.loads(p.stdout)
             break
@@ -187,14 +187,14 @@ def magura_candidates(task, root, glossary=None, top=10, singles=3):
     About 22 files — as many as one agent run reads (exp15.1: 5 of the 6 files a sqlfluff rule
     needs; the registration file only through the glossary)."""
     try:
-        from magura.triangulate import find_sources, triangulate
+        from magura.consensus import find_sources, consensus
     except ImportError:
         return None
     src = find_sources(root)
     if glossary:
         src["glossary"] = glossary
     try:
-        r = triangulate(task, root, top=top, singles=singles, sources=src)
+        r = consensus(task, root, top=top, singles=singles, sources=src)
     except ValueError:
         return None
     out = {}
@@ -214,7 +214,7 @@ def smart_search(task, root, k=10, glossary=None, kn=5, neighbours_too=False, to
     lists = {}
     found = magura_candidates(task, root, glossary, top, singles)
     if found is None:
-        lists = triangulate_lists(task, root)
+        lists = consensus_lists(task, root)
         lists["magura"] = magura_list(task, root, glossary)
         found = {f: [f"{s} #{r}" for s, r in srcs] for f, srcs in candidates(lists, k).items()}
     near = {}
