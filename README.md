@@ -1475,6 +1475,27 @@ The same feature exists in **vyrii** (the web UI) as **"AutoCut Context"**, unde
 
 ---
 
+### Two steps: condense the input, then answer (`/dual`)
+
+A good model on a weak computer often slows down or loses the thread at a context of only 5,000 tokens. With `/dual on` every question is asked in two steps:
+
+1. each large input in the context (a file, a `/tree`, a command's output; over ~500 tokens) goes to the same model **alone**, with your question: *what is the most important in this information for the task, up to 5 points*;
+2. your question is answered from these main points instead of the whole texts.
+
+```
+/tree src
+/dual on
+where is the sorting of lines done?
+/dual              on, ~400 tokens sent instead of ~5200
+/dual off          the whole texts are sent again
+```
+
+Nothing is lost: the whole texts stay in the context, only the main points are sent instead of them. An input is condensed once, for the question that met it first; `/dual on` again forgets the main points and takes new ones for the next question. Your question, the model's replies, `/watch` files, images and agents are not condensed.
+
+**The price:** the first question waits for one more reply per large input. The gain comes with the next questions: the context stays short. **Not for editing:** turn it off before `/patch`, `/edit` or `/fix`, the model must see the code itself. **Small models** choose the main thing badly: in our trial (a listing of 273 files) a 35B model kept 5 % of it and answered as well as from the whole, a 3B model answered somewhat worse.
+
+---
+
 ### MCP (Model Context Protocol)
 
 Connect external tool servers to give the AI access to filesystems, databases, web pages, and more.
@@ -1823,6 +1844,7 @@ Full guide: `/doc flows`
 | `/tempctx show` | Show agent context size — only available inside an agent loop |
 | `/tempctx cut` | Remove oldest messages from agent context until it fits |
 | `/tempctx clear` | Reset agent context to system prompt + task only |
+| `/dual on` / `/dual off` | Large inputs are condensed for your question by the same model before it is answered (off by default) |
 | `/think exclude` | Strip `<think>` blocks from context (default) |
 | `/think include` | Keep `<think>` blocks in context (pass model reasoning to next turn) |
 | `/think show` | Show `<think>` blocks in terminal (default) |

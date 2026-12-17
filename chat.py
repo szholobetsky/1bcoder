@@ -2261,6 +2261,22 @@ Output capture operators (work with any command — LLM reply, tool, proc):
           ACTION: /tempctx cut
           ACTION: /tempctx clear
 
+/dual on            Two steps for a good model that gets slow or lost in a long context:
+                    before your question is answered, each large input in the context (a
+                    file, a /tree, a command's output; over ~500 tokens) is given to the same
+                    model alone, with your question: "what is the most important in this for
+                    the task". The question is then answered from these main points.
+/dual off           The whole texts are sent again (default). Nothing was lost: they stay in the
+                    context all the time, only the main points were sent instead of them.
+/dual               On or off, and how many tokens are sent instead of how many.
+    An input is condensed once, for the question that met it first. Another question needs
+    something else from it: /dual on again forgets the main points and takes new ones.
+    Your question, the model's replies, /watch files, images and agents are not condensed.
+    Before /patch, /edit or /fix use /dual off: the model must see the code itself.
+    e.g.  /tree src
+          /dual on
+          where is the sorting of lines done?
+
 /think include      Keep <think>...</think> blocks in context (pass reasoning to next model).
 /think exclude      Strip <think> from context (default).
 /think show         Show <think> blocks in terminal (default).
@@ -4309,7 +4325,7 @@ _KNOWN_CMDS = [
     "/save", "/save_code", "/write", "/run", "/script", "/mcp",
     "/parallel", "/patch", "/patch_code", "/fix", "/fim", "/fimctx", "/bkup", "/diff", "/agent", "/tree",
     "/ls", "/mkdir",
-    "/find", "/grep", "/tail", "/map", "/ctx", "/think", "/format", "/param", "/model",
+    "/find", "/grep", "/tail", "/map", "/ctx", "/dual", "/think", "/format", "/param", "/model",
     "/host", "/help", "/?", "/search_code", "/init", "/clear", "/stats", "/exit",
     "/prompt", "/proc", "/team", "/var", "/config", "/alias",
     "/doc", "/tempctx", "/proj", "/note", "/command", "/text", "/role", "/ask", "/translate",
@@ -4353,6 +4369,7 @@ _CMD_SPEC = {
     "/ctx":      dict(file_idx=None, kw_idx=1, keywords=["clear", "cut", "compact", "save", "load", "savepoint", "compose", "list"]),
     "/tempctx":      dict(file_idx=None, kw_idx=1, keywords=["clear", "cut", "compact"]),    
     "/think":    dict(file_idx=None, kw_idx=1, keywords=["include", "exclude", "show", "hide"]),
+    "/dual":     dict(file_idx=None, kw_idx=1, keywords=["on", "off"]),
     "/script":     dict(file_idx=None, kw_idx=1, keywords=[
                       "list", "help", "open", "create", "show", "run", "add",
                       "clear", "reset", "reapply", "refresh", "apply"]),
@@ -6129,6 +6146,8 @@ class CoderCLI:
             self._cmd_init()
         elif user_input.startswith("/ctx"):
             self._cmd_ctx(user_input)
+        elif user_input == "/dual" or user_input.startswith("/dual "):
+            self._cmd_dual(user_input)
         elif user_input.startswith("/think"):
             parts = user_input.split()
             sub = parts[1] if len(parts) > 1 else ""
@@ -6334,7 +6353,7 @@ class CoderCLI:
                     print(f"  [{_tr_lang}→en] [translation failed — sending original]")
             self.messages.append({"role": "user", "content": msg_content})
             self._sep("AI")
-            reply = self._stream_chat(self._with_watched(self._ctx_window_projection(self.messages)))
+            reply = self._ask_model()
             if reply:
                 self.last_reply = reply
                 self._last_output = reply
@@ -6873,6 +6892,75 @@ advanced_tools =
         est = sum(len(m.get("content") or "") for m in projected) // 4
         mid_note = f"  mid:{mid_algo} limit:{mid_limit}" if mid_algo else ""
         _ok(f"[ctx window] enabled  first:{first} last:{last}{mid_note}  → ~{est:,} tokens next call ({len(projected)}/{len(self.messages)} messages)")
+
+    # ── /dual: the input is condensed for the question before the question is asked ──
+    # None = off, else {whole text of a message: the main points sent instead of it}.
+    # The stored messages are never touched (as with /ctx window).
+    _dual: dict | None = None
+    _DUAL_MIN = 2000        # characters (~500 tokens): a shorter input is sent as it is
+    _DUAL_PROMPT = ("What is the most important in this information for the task? Write out up to "
+                    "5 points. Copy the names exactly as they are written in the information.")
+
+    def _cmd_dual(self, user_input: str):
+        parts = user_input.split()
+        sub = parts[1].lower() if len(parts) > 1 else ""
+        if len(parts) > 2 or sub not in ("", "on", "off"):
+            print("NOT DONE - WRONG COMMAND FORMAT\nusage: /dual on | off")
+        elif sub == "on":
+            self._dual = {}
+            _ok("[dual] on - large inputs are condensed for your question before it is answered")
+        elif sub == "off":
+            self._dual = None
+            _ok("[dual] off - the whole texts are sent")
+        elif self._dual is None:
+            print("[dual] off  usage: /dual on | off")
+        else:
+            whole = sum(len(m.get("content") or "") for m in self.messages) // 4
+            sent = sum(len(self._dual.get(m.get("content"), m.get("content")) or "")
+                       for m in self.messages) // 4
+            print(f"[dual] on - {len(self._dual)} input(s) condensed, "
+                  f"~{sent} tokens sent instead of ~{whole}")
+
+    def _dual_view(self, messages: list) -> list | None:
+        """/dual on: a copy of messages with every large input replaced by its main points
+        for the last message (the question). Each input goes to the model alone, so it never
+        has them all in front of it. None = interrupted (Ctrl+C)."""
+        if self._dual is None or not messages:
+            return messages
+        task = messages[-1].get("content") or ""
+        new = []
+        for m in messages[:-1]:
+            text = m.get("content") or ""
+            if (m.get("role") == "user" and not m.get("images") and len(text) > self._DUAL_MIN
+                    and text not in self._dual and text not in new):
+                new.append(text)
+        for n, text in enumerate(new, 1):
+            head = text.lstrip().split("\n", 1)[0].strip()[:150]
+            print(f"{_DIM}[dual] {n}/{len(new)} {head[:80]} (~{len(text) // 4} tokens){_R}")
+            points = self._stream_chat([{"role": "user", "content":
+                                         f"{text}\n\nTask: {task}\n\n{self._DUAL_PROMPT}"}])
+            if points is None:
+                return None
+            points = re.sub(r"<think>.*?</think>", "", points, flags=re.DOTALL).strip()
+            if not points:
+                _warn("[dual] no main points - this input is sent whole")
+                continue
+            note = f"{head}\n[only the main points of it for the question]\n{points}"
+            self._dual[text] = note if len(note) < len(text) else text
+            print(f"{_DIM}[dual] ~{len(text) // 4} -> ~{len(self._dual[text]) // 4} tokens{_R}")
+        if new:
+            self._sep("AI")
+        return [dict(m, content=self._dual[m["content"]])
+                if m.get("role") == "user" and not m.get("images")
+                and m.get("content") in self._dual else m
+                for m in messages[:-1]] + messages[-1:]
+
+    def _ask_model(self) -> str | None:
+        """The reply to the last message of the chat: /dual, /ctx window, /watch applied."""
+        view = self._dual_view(self.messages)
+        if view is None:
+            return None
+        return self._stream_chat(self._with_watched(self._ctx_window_projection(view)))
 
     def _ctx_window_projection(self, messages: list) -> list:
         """Non-destructive windowed projection of messages for the current /ctx window
@@ -8360,7 +8448,7 @@ advanced_tools =
             self.messages.append(msg)
             if has_prompt:
                 self._sep("AI")
-                reply = self._stream_chat(self._with_watched(self._ctx_window_projection(self.messages)))
+                reply = self._ask_model()
                 print()
                 if reply:
                     self.last_reply = reply
@@ -9849,7 +9937,7 @@ advanced_tools =
 
     _COMMAND_STATE = ("params", "timeout", "think_in_ctx", "think_show", "log_requests",
                       "_proc_active", "_proc_before", "_proc_gates", "_proc_gates_post",
-                      "_role", "_hooks", "_vars", "_agent_ctx", "_ctx_window",
+                      "_role", "_hooks", "_vars", "_agent_ctx", "_ctx_window", "_dual",
                       "model", "base_url", "provider", "num_ctx",
                       "_meta_size", "_meta_quant", "_meta_ctx", "_script_file")
 
@@ -12081,7 +12169,7 @@ Config stored in ~/.1bcoder/translate.json
                 self._save_prompt(prompt_name, text)
         self.messages.append({"role": "user", "content": text})
         self._sep("AI")
-        reply = self._stream_chat(self._with_watched(self._ctx_window_projection(self.messages)))
+        reply = self._ask_model()
         if reply:
             self.last_reply = reply
             self._last_output = reply
